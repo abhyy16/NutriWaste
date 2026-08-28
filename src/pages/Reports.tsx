@@ -9,14 +9,9 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAuth } from '../hooks/useAuth';
-import { calculateCumulativeWasteFromRecaps, calculateCumulativeWasteFromTransactions, getTransactionWastePercentage } from '../lib/recap';
-
-interface PatientWasteBreakdown {
-  patientName: string;
-  medicalRecordNumber: string;
-  avgWastePercentage: number;
-  txCount: number;
-}
+import { calculateCumulativeWasteFromRecaps, calculateCumulativeWasteFromTransactions, getTransactionWastePercentage, getPatientKey, getTransactionCycleDay, getComstockPercentage, PatientWasteBreakdown } from '../lib/recap';
+import DietSelect from '../components/DietSelect';
+import { saveCustomDiet } from '../constants/dietOptions';
 
 interface BarChartItem {
   label: string;
@@ -36,6 +31,7 @@ function MiniBarChartCard({ title, data, maxItem, minItem, icon: Icon }: {
 }) {
   const [showFormulaModal, setShowFormulaModal] = useState(false);
   const [expandedItem, setExpandedItem] = useState<string | null>(null);
+  const [expandedPatientKey, setExpandedPatientKey] = useState<string | null>(null);
 
   return (
     <div className="bg-white p-6 rounded-[2.5rem] border border-slate-200/85 shadow-[0_10px_30px_-15px_rgba(148,163,184,0.12)] flex flex-col space-y-5 transition-all duration-300 hover:shadow-[0_20px_45px_-12px_rgba(148,163,184,0.18)] hover:border-slate-350">
@@ -148,7 +144,7 @@ function MiniBarChartCard({ title, data, maxItem, minItem, icon: Icon }: {
                   exit={{ opacity: 0, height: 0 }}
                   className="pt-2 border-t border-slate-200/80 space-y-2 text-[10.5px] text-slate-600"
                 >
-                  <div className="bg-white p-3 rounded-xl border border-slate-200 space-y-2 shadow-xs">
+                  <div className="bg-white p-3 rounded-xl border border-slate-200 space-y-2.5 shadow-xs">
                     <div className="flex items-center justify-between">
                       <p className="font-black text-slate-800 flex items-center gap-1 uppercase tracking-wider text-[9.5px] font-display">
                         <Activity size={12} className="text-emerald-600" />
@@ -158,24 +154,76 @@ function MiniBarChartCard({ title, data, maxItem, minItem, icon: Icon }: {
                     </div>
 
                     {item.patientBreakdown && item.patientBreakdown.length > 0 ? (
-                      <div className="space-y-2">
-                        <p className="font-bold text-slate-500 text-[9px] uppercase tracking-wider">
-                          1. Rata-Rata Sisa per Pasien ({item.totalPatients} Pasien Terlibat):
-                        </p>
-                        <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
-                          {item.patientBreakdown.map((p, idx) => (
-                            <div key={idx} className="flex justify-between items-center text-[10px] bg-slate-50 p-1.5 rounded-lg border border-slate-150">
-                              <span className="font-bold text-slate-700 truncate max-w-[180px]">
-                                {p.patientName} <span className="text-slate-400 font-normal">(RM: {p.medicalRecordNumber})</span>
-                              </span>
-                              <span className="font-mono font-bold text-slate-800 shrink-0">
-                                {p.avgWastePercentage.toFixed(1)}% <span className="text-slate-400 font-normal">({p.txCount}x)</span>
-                              </span>
-                            </div>
-                          ))}
+                      <div className="space-y-2.5">
+                        <div>
+                          <p className="font-bold text-slate-500 text-[9px] uppercase tracking-wider mb-1">
+                            1. Rata-Rata Sisa Tiap Pasien ({item.totalPatients} Pasien Terlibat):
+                          </p>
+                          <p className="text-[9.5px] text-slate-400 italic mb-1.5">
+                            Klik nama pasien untuk melihat rincian per jam makan / asesmennya:
+                          </p>
+                          <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                            {item.patientBreakdown.map((p, idx) => {
+                              const isPatientExpanded = expandedPatientKey === (p.patientKey || `${p.patientName}_${idx}`);
+                              const patientIdKey = p.patientKey || `${p.patientName}_${idx}`;
+
+                              return (
+                                <div key={idx} className="bg-slate-50 rounded-xl border border-slate-200/80 overflow-hidden transition">
+                                  <div 
+                                    onClick={() => setExpandedPatientKey(isPatientExpanded ? null : patientIdKey)}
+                                    className="flex justify-between items-center text-[10px] p-2 hover:bg-slate-100/90 cursor-pointer transition select-none"
+                                  >
+                                    <div className="flex items-center gap-1.5 truncate max-w-[200px]">
+                                      <span className="font-bold text-slate-700">{p.patientName}</span>
+                                      <span className="text-slate-400 font-normal text-[9px]">(RM: {p.medicalRecordNumber})</span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0 font-mono">
+                                      <span className={`font-bold ${p.avgWastePercentage > 20 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                                        {p.avgWastePercentage.toFixed(1)}%
+                                      </span>
+                                      <span className="text-emerald-800 bg-emerald-100/80 px-1.5 py-0.5 rounded text-[8.5px] font-bold flex items-center gap-0.5">
+                                        {p.txCount}x asesmen {isPatientExpanded ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+                                      </span>
+                                    </div>
+                                  </div>
+
+                                  {isPatientExpanded && p.assessments && p.assessments.length > 0 && (
+                                    <div className="bg-white p-2.5 border-t border-slate-200/70 space-y-1.5 text-[9px]">
+                                      <p className="text-[8.5px] font-bold text-slate-500 uppercase tracking-wider">
+                                        Rincian Asesmen Pasien ({p.assessments.length}x data observasi):
+                                      </p>
+                                      <div className="space-y-1">
+                                        {p.assessments.map((a, aIdx) => (
+                                          <div key={aIdx} className="flex justify-between items-center py-1 border-b border-slate-100 last:border-0">
+                                            <div className="text-slate-600 truncate max-w-[180px]">
+                                              <span className="font-bold text-slate-700 capitalize">
+                                                {a.mealTime.replace('_', ' ')}
+                                              </span>
+                                              <span className="text-slate-400 ml-1">({a.dateStr})</span>
+                                              {a.comstockScale !== undefined && a.comstockScale !== null && (
+                                                <span className="text-slate-500 ml-1 font-mono text-[8px] bg-slate-100 px-1 rounded">
+                                                  Skala {a.comstockScale}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <span className={`font-mono font-bold ${a.percentage > 20 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                                              {a.percentage.toFixed(1)}%
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                      <div className="pt-1.5 border-t border-slate-150 text-[8.5px] font-mono text-slate-600 bg-slate-50 p-2 rounded-lg">
+                                        Perhitungan Rata-rata Pasien: ({p.assessments.map(a => `${a.percentage.toFixed(0)}%`).join(' + ')}) ÷ {p.assessments.length} = <span className="font-bold text-slate-800">{p.avgWastePercentage.toFixed(1)}%</span>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
 
-                        <div className="pt-2 border-t border-slate-100 space-y-1 font-mono text-[10px]">
+                        <div className="pt-2 border-t border-slate-200 space-y-1.5 font-mono text-[10px]">
                           <div className="flex justify-between text-slate-600">
                             <span>2. Total Kumulatif Sisa:</span>
                             <span className="font-bold">{item.totalCumulativeWaste?.toFixed(1) || '0.0'}%</span>
@@ -184,7 +232,7 @@ function MiniBarChartCard({ title, data, maxItem, minItem, icon: Icon }: {
                             <span>3. Jumlah Pasien:</span>
                             <span className="font-bold">{item.totalPatients} orang</span>
                           </div>
-                          <div className="flex justify-between items-center pt-1.5 border-t border-slate-200 text-emerald-800 font-black text-[11px] bg-emerald-50/80 p-2 rounded-lg">
+                          <div className="flex justify-between items-center pt-2 border-t border-slate-200 text-emerald-900 font-black text-[11px] bg-emerald-50/90 p-2 rounded-xl border border-emerald-200">
                             <span>Hasil: ({item.totalCumulativeWaste?.toFixed(1) || '0.0'}% ÷ {item.totalPatients})</span>
                             <span className="text-emerald-700 text-xs font-black">{item.percentage.toFixed(1)}%</span>
                           </div>
@@ -532,7 +580,7 @@ export default function Reports() {
   }>();
 
   filteredTransactions.forEach(t => {
-    const key = (t.medicalRecordNumber || t.patientName || 'Unknown').trim().toLowerCase();
+    const key = getPatientKey(t);
     const existing = patientRecapMap.get(key);
     const stdW = (t.wasteWeight + t.consumptionWeight) || 400;
     const pct = getTransactionWastePercentage(t);
@@ -645,10 +693,11 @@ export default function Reports() {
       'Buah'
     ];
 
-    const pKey = (pr.patientKey || pr.medicalRecordNumber || pr.patientName || '').trim().toLowerCase();
+    const pKey = pr.patientKey || getPatientKey(pr);
     const pTxs = transactions.filter(t => 
-      (t.medicalRecordNumber || t.patientName || '').trim().toLowerCase() === pKey ||
-      (t.patientName || '').toLowerCase() === (pr.patientName || '').toLowerCase()
+      getPatientKey(t) === pKey ||
+      (pr.txIds && pr.txIds.includes(t.id)) ||
+      ((t.patientName || '').toLowerCase() === (pr.patientName || '').toLowerCase() && (t.wardName || t.wardId || '') === (pr.wardName || pr.wardId || ''))
     );
 
     const defaultItems = foodCategories.map(cat => {
@@ -706,14 +755,18 @@ export default function Reports() {
 
     setSavingGroup(true);
     try {
+      if (editingGroup.dietType) {
+        saveCustomDiet(editingGroup.dietType);
+      }
+
       const sampleTx = transactions.find(t => 
-        (t.medicalRecordNumber || t.patientName || '').trim().toLowerCase() === editingGroup.key ||
+        getPatientKey(t) === editingGroup.key ||
         (t.patientName || '').toLowerCase() === editingGroup.patientName.toLowerCase()
       );
 
       const promises = editingGroup.items.map(async (item) => {
         const stdW = 400;
-        const wasteWeight = item.comstockScale !== undefined && item.comstockScale !== null ? (stdW * (item.comstockScale / 5)) : 0;
+        const wasteWeight = item.comstockScale !== undefined && item.comstockScale !== null ? (stdW * (getComstockPercentage(item.comstockScale) / 100)) : 0;
         const consumptionWeight = stdW - wasteWeight;
 
         if (item.id.startsWith('new_')) {
@@ -763,14 +816,14 @@ export default function Reports() {
       await Promise.all(promises);
 
       setTransactions(prev => prev.map(t => {
-        const isMatch = (t.medicalRecordNumber || t.patientName || '').trim().toLowerCase() === editingGroup.key ||
+        const isMatch = getPatientKey(t) === editingGroup.key ||
           (t.patientName || '').toLowerCase() === editingGroup.patientName.toLowerCase();
 
         const updatedItem = editingGroup.items.find(it => it.id === t.id);
 
         if (updatedItem) {
           const stdW = 400;
-          const wasteWeight = updatedItem.comstockScale !== undefined && updatedItem.comstockScale !== null ? (stdW * (updatedItem.comstockScale / 5)) : 0;
+          const wasteWeight = updatedItem.comstockScale !== undefined && updatedItem.comstockScale !== null ? (stdW * (getComstockPercentage(updatedItem.comstockScale) / 100)) : 0;
           const consumptionWeight = stdW - wasteWeight;
 
           return {
@@ -817,8 +870,12 @@ export default function Reports() {
 
     setSavingPatient(true);
     try {
+      if (editingPatient.dietType) {
+        saveCustomDiet(editingPatient.dietType);
+      }
+
       const matchingTxs = transactions.filter(t => 
-        (t.medicalRecordNumber || t.patientName || '').trim().toLowerCase() === editingPatient.patientKey ||
+        getPatientKey(t) === editingPatient.patientKey ||
         (t.patientName || '').toLowerCase() === (editingPatient?.patientName || '').toLowerCase()
       );
 
@@ -831,14 +888,14 @@ export default function Reports() {
           patientAge: Number(editingPatient.patientAge) || 0,
           wardName: editingPatient.wardName,
           roomNumber: editingPatient.roomNumber || null,
-          dietType: editingPatient.dietType || 'Biasa'
+          dietType: editingPatient.dietType || 'Diet Biasa (Nasi)'
         });
       });
 
       await Promise.all(promises);
 
       setTransactions(prev => prev.map(t => {
-        const isMatch = (t.medicalRecordNumber || t.patientName || '').trim().toLowerCase() === editingPatient.patientKey ||
+        const isMatch = getPatientKey(t) === editingPatient.patientKey ||
           (t.patientName || '').toLowerCase() === (editingPatient?.patientName || '').toLowerCase();
         
         if (!isMatch) return t;
@@ -868,8 +925,12 @@ export default function Reports() {
 
     setSavingSingleTx(true);
     try {
+      if (editingSingleTx.dietType) {
+        saveCustomDiet(editingSingleTx.dietType);
+      }
+
       const stdW = (editingSingleTx.wasteWeight + editingSingleTx.consumptionWeight) || 400;
-      const wasteWeight = editingSingleTx.comstockScale !== undefined && editingSingleTx.comstockScale !== null ? (stdW * (editingSingleTx.comstockScale / 5)) : editingSingleTx.wasteWeight;
+      const wasteWeight = editingSingleTx.comstockScale !== undefined && editingSingleTx.comstockScale !== null ? (stdW * (getComstockPercentage(editingSingleTx.comstockScale) / 100)) : editingSingleTx.wasteWeight;
       const consumptionWeight = stdW - wasteWeight;
 
       const txRef = doc(db, 'transactions', editingSingleTx.id);
@@ -880,7 +941,7 @@ export default function Reports() {
         patientAge: Number(editingSingleTx.patientAge) || 0,
         wardName: editingSingleTx.wardName || 'Rawat Inap',
         roomNumber: editingSingleTx.roomNumber || null,
-        dietType: editingSingleTx.dietType || 'Biasa',
+        dietType: editingSingleTx.dietType || 'Diet Biasa (Nasi)',
         mealTime: editingSingleTx.mealTime || 'makan_siang',
         foodType: editingSingleTx.foodType || 'Makanan Pokok',
         comstockScale: editingSingleTx.comstockScale,
@@ -909,11 +970,11 @@ export default function Reports() {
       const searchKey = (patientKey || '').trim().toLowerCase();
       const targetName = (patientName || '').trim().toLowerCase();
       targetIds = transactions.filter(t => {
-        const k = (t.medicalRecordNumber || t.patientName || 'Unknown').trim().toLowerCase();
+        const k = getPatientKey(t);
         const mr = (t.medicalRecordNumber || '').trim().toLowerCase();
         const pName = (t.patientName || '').trim().toLowerCase();
         return (
-          (searchKey !== '' && searchKey !== 'unknown' && searchKey !== '-' && (k === searchKey || mr === searchKey)) ||
+          (searchKey !== '' && searchKey !== 'unknown' && searchKey !== '-' && (k === searchKey || (mr && mr !== '-' && mr === searchKey))) ||
           (targetName !== '' && pName === targetName)
         );
       }).map(t => t.id);
@@ -1108,22 +1169,8 @@ export default function Reports() {
       pr.wastePercentage <= 20 ? 'Sesuai Standar (<=20%)' : 'Sisa Tinggi (>20%)'
     ]);
 
-    if (patientRecaps.length > 0) {
-      recapTableData.push([
-        '',
-        'REKAPITULASI',
-        `RATA-RATA KUMULATIF (${totalPatients} PASIEN)`,
-        '-',
-        '-',
-        '-',
-        '-',
-        '-',
-        '-',
-        `${overallWastePercentage.toFixed(1)}%`,
-        overallWastePercentage <= 20 ? 'Ya' : 'Tidak',
-        overallWastePercentage <= 20 ? 'Sesuai Standar (<=20%)' : 'Sisa Tinggi (>20%)'
-      ]);
-    }
+    const isOverallEfficient = overallWastePercentage <= 20;
+    const formattedOverallWaste = `${overallWastePercentage.toFixed(2).replace('.', ',')}%`;
 
     autoTable(doc, {
       startY: 36,
@@ -1144,6 +1191,64 @@ export default function Reports() {
         ]
       ],
       body: recapTableData,
+      foot: [
+        [
+          {
+            content: 'Kumulatif Sisa Makanan x 100 %\nJumlah Sampel',
+            colSpan: 9,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8,
+              fillColor: [241, 245, 249],
+              textColor: [15, 23, 42],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: formattedOverallWaste,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8.5,
+              fillColor: [241, 245, 249],
+              textColor: isOverallEfficient ? [5, 150, 105] : [225, 29, 72],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: isOverallEfficient ? 'Terpenuhi' : 'Tidak Terpenuhi',
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8,
+              fillColor: [241, 245, 249],
+              textColor: isOverallEfficient ? [5, 150, 105] : [225, 29, 72],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: '≤20%',
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8,
+              fillColor: [241, 245, 249],
+              textColor: [71, 85, 105],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          }
+        ]
+      ],
+      showFoot: 'lastPage',
       theme: 'grid',
       headStyles: {
         fillColor: [5, 150, 105],
@@ -1198,15 +1303,20 @@ export default function Reports() {
       
       let dayOfWeekNum = -1;
       if (t.timestamp) {
-        dayOfWeekNum = t.timestamp.getDay();
+        try {
+          const d = t.timestamp instanceof Date ? t.timestamp : (t.timestamp.toDate ? t.timestamp.toDate() : new Date(t.timestamp));
+          dayOfWeekNum = d.getDay();
+        } catch (e) {
+          dayOfWeekNum = -1;
+        }
       }
       const dayMap: Record<string, number> = {
         'minggu': 0, 'senin': 1, 'selasa': 2, 'rabu': 3, 'kamis': 4, 'jumat': 5, 'sabtu': 6
       };
       const dayOfWeekMatch = excludeFilter === 'dayOfWeek' || selectedDayOfWeek === 'all' || dayOfWeekNum === dayMap[selectedDayOfWeek.toLowerCase()];
       
-      const menu = menus.find(m => m.id === t.menuId);
-      const cycleDayMatch = excludeFilter === 'cycleDay' || selectedCycleDay === 'all' || (menu && String(menu.cycleDay) === selectedCycleDay);
+      const tCycle = getTransactionCycleDay(t, menus);
+      const cycleDayMatch = excludeFilter === 'cycleDay' || selectedCycleDay === 'all' || String(tCycle) === selectedCycleDay;
       
       return wardMatch && mealTimeMatch && foodTypeMatch && dayOfWeekMatch && cycleDayMatch;
     });
@@ -1264,7 +1374,15 @@ export default function Reports() {
 
   const wasteByDay = daysOfWeek.map(d => {
     const matchingTxs = getFilteredForChart('dayOfWeek').filter(t => {
-      const tDay = t.timestamp ? t.timestamp.getDay() : -1;
+      let tDay = -1;
+      if (t.timestamp) {
+        try {
+          const dt = t.timestamp instanceof Date ? t.timestamp : (t.timestamp.toDate ? t.timestamp.toDate() : new Date(t.timestamp));
+          tDay = dt.getDay();
+        } catch (e) {
+          tDay = -1;
+        }
+      }
       return tDay === d.value;
     });
     const { overallWastePercentage, totalPatients, totalCumulativeWaste, patientBreakdown } = calculateCumulativeWasteFromTransactions(matchingTxs);
@@ -1285,8 +1403,7 @@ export default function Reports() {
   const cycleDays = Array.from({ length: 10 }, (_, i) => i + 1);
 
   const wasteByCycle = cycleDays.map(cd => {
-    const matchingMenuIds = menus.filter(m => m.cycleDay === cd).map(m => m.id);
-    const matchingTxs = getFilteredForChart('cycleDay').filter(t => matchingMenuIds.includes(t.menuId));
+    const matchingTxs = getFilteredForChart('cycleDay').filter(t => getTransactionCycleDay(t, menus) === cd);
     const { overallWastePercentage, totalPatients, totalCumulativeWaste, patientBreakdown } = calculateCumulativeWasteFromTransactions(matchingTxs);
     return {
       label: `Hari ${cd}`,
@@ -1370,6 +1487,9 @@ export default function Reports() {
       ];
     });
 
+    const isOverallEfficient = overallWastePercentage <= 20;
+    const formattedOverallWaste = `${overallWastePercentage.toFixed(2).replace('.', ',')}%`;
+
     autoTable(doc, {
       startY: 26,
       head: [
@@ -1392,6 +1512,76 @@ export default function Reports() {
         ]
       ],
       body: tableData,
+      foot: [
+        [
+          {
+            content: 'Kumulatif Sisa Makanan x 100 %\nJumlah Sampel',
+            colSpan: 7,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 7.5,
+              fillColor: [241, 245, 249],
+              textColor: [15, 23, 42],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: formattedOverallWaste,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8,
+              fillColor: [241, 245, 249],
+              textColor: isOverallEfficient ? [5, 150, 105] : [225, 29, 72],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: isOverallEfficient ? 'Terpenuhi' : 'Tidak Terpenuhi',
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 7.5,
+              fillColor: [241, 245, 249],
+              textColor: isOverallEfficient ? [5, 150, 105] : [225, 29, 72],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: '≤20%',
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 7.5,
+              fillColor: [241, 245, 249],
+              textColor: [71, 85, 105],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: '-',
+            colSpan: 2,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fillColor: [241, 245, 249],
+              textColor: [148, 163, 184],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          }
+        ]
+      ],
+      showFoot: 'lastPage',
       theme: 'grid',
       headStyles: {
         fillColor: [30, 41, 59], // Slate 800
@@ -1481,6 +1671,64 @@ export default function Reports() {
         ]
       ],
       body: recapTableData,
+      foot: [
+        [
+          {
+            content: 'Kumulatif Sisa Makanan x 100 %\nJumlah Sampel',
+            colSpan: 8,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8,
+              fillColor: [241, 245, 249],
+              textColor: [15, 23, 42],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: formattedOverallWaste,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8.5,
+              fillColor: [241, 245, 249],
+              textColor: isOverallEfficient ? [5, 150, 105] : [225, 29, 72],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: isOverallEfficient ? 'Terpenuhi' : 'Tidak Terpenuhi',
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8,
+              fillColor: [241, 245, 249],
+              textColor: isOverallEfficient ? [5, 150, 105] : [225, 29, 72],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: '≤20%',
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8,
+              fillColor: [241, 245, 249],
+              textColor: [71, 85, 105],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          }
+        ]
+      ],
+      showFoot: 'lastPage',
       theme: 'grid',
       headStyles: {
         fillColor: [5, 150, 105], // emerald-600
@@ -2193,12 +2441,10 @@ export default function Reports() {
 
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-slate-500 uppercase">Jenis Diet</label>
-                <input 
-                  type="text"
-                  value={editingPatient.dietType}
-                  onChange={e => setEditingPatient({...editingPatient, dietType: e.target.value})}
-                  placeholder="misal: Makanan Biasa"
-                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-200"
+                <DietSelect
+                  value={editingPatient.dietType || ''}
+                  onChange={val => setEditingPatient({...editingPatient, dietType: val})}
+                  className="w-full"
                 />
               </div>
 
@@ -2329,12 +2575,10 @@ export default function Reports() {
 
                 <div className="space-y-1">
                   <label className="text-[10px] font-bold text-slate-500 uppercase">Jenis Diet</label>
-                  <input 
-                    type="text"
-                    value={editingGroup.dietType}
-                    onChange={e => setEditingGroup({...editingGroup, dietType: e.target.value})}
-                    placeholder="Makanan Biasa / Lunak"
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl font-bold text-xs text-slate-800 outline-none focus:ring-2 focus:ring-emerald-300"
+                  <DietSelect
+                    value={editingGroup.dietType || ''}
+                    onChange={val => setEditingGroup({...editingGroup, dietType: val})}
+                    className="w-full"
                   />
                 </div>
               </div>
@@ -2602,11 +2846,10 @@ export default function Reports() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-500 uppercase">Jenis Diet</label>
-                  <input 
-                    type="text"
-                    value={editingSingleTx.dietType || 'Biasa'}
-                    onChange={e => setEditingSingleTx({...editingSingleTx, dietType: e.target.value})}
-                    className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-200"
+                  <DietSelect
+                    value={editingSingleTx.dietType || ''}
+                    onChange={val => setEditingSingleTx({...editingSingleTx, dietType: val})}
+                    className="w-full"
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -3290,6 +3533,25 @@ export default function Reports() {
                                 </tr>
                               )}
                             </tbody>
+                            {patientRecaps.length > 0 && (
+                              <tfoot className="bg-slate-100 font-bold border-t-2 border-slate-300 text-slate-800">
+                                <tr>
+                                  <td colSpan={8} className="px-3 py-2.5 text-center leading-tight">
+                                    <span className="border-b border-slate-700 pb-0.5 inline-block">Kumulatif Sisa Makanan x 100 %</span>
+                                    <br />
+                                    <span>Jumlah Sampel</span>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-center font-mono font-black text-emerald-800 bg-slate-200/60">
+                                    {overallWastePercentage.toFixed(2).replace('.', ',')}%
+                                  </td>
+                                  <td className="px-3 py-2.5 text-center">
+                                    <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${overallWastePercentage <= 20 ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'}`}>
+                                      {overallWastePercentage <= 20 ? 'Terpenuhi (≤20%)' : 'Tidak Terpenuhi (>20%)'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              </tfoot>
+                            )}
                           </table>
                         </div>
                       </div>

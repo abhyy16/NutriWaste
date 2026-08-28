@@ -41,6 +41,7 @@ export interface Transaction {
   mealTime: MealTime;
   foodType?: string;
   menuId: string;
+  cycleDay?: number; // Hari Siklus Menu (1-10)
   comstockScale: number; // 0-5
   wasteWeight: number;
   consumptionWeight: number;

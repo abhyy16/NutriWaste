@@ -1,14 +1,110 @@
 import { Transaction, COMSTOCK_VALUES } from '../types';
 
+/**
+ * Menghasilkan kunci identifikasi unik per pasien yang aman dan tidak tertumpuk/bertabrakan
+ * bahkan jika Nomor Rekam Medis (No. RM) tidak diisi atau bernilai '-'.
+ */
+export function getPatientKey(t: {
+  medicalRecordNumber?: string | null;
+  patientName?: string | null;
+  wardId?: string | null;
+  wardName?: string | null;
+  roomNumber?: string | null;
+}): string {
+  const mr = (t.medicalRecordNumber || '').trim();
+  const name = (t.patientName || 'unnamed').trim().toLowerCase();
+  
+  // Jika memiliki No RM yang valid (bukan '-' atau kosong atau 'null')
+  if (mr && mr !== '-' && mr.toLowerCase() !== 'null' && mr.toLowerCase() !== 'undefined') {
+    return `rm:${mr.toLowerCase()}`;
+  }
+  
+  // Jika No RM kosong/'-', kelompokkan berdasarkan Nama Pasien + Ruangan agar tidak tertumpuk menjadi 1 pasien
+  const ward = (t.wardName || t.wardId || '').trim().toLowerCase();
+  const room = (t.roomNumber && t.roomNumber !== '-' ? t.roomNumber.trim().toLowerCase() : '');
+  return `name:${name}_w:${ward}_r:${room}`;
+}
+
+/**
+ * Mengubah skala Comstock (0-5) ke persentase sisa makanan standar:
+ * Skala 0: 0% (Habis Total)
+ * Skala 1: 25% (Sisa 1/4)
+ * Skala 2: 50% (Sisa 1/2)
+ * Skala 3: 75% (Sisa 3/4)
+ * Skala 4: 95% (Hampir Utuh)
+ * Skala 5: 100% (Utuh)
+ */
+export function getComstockPercentage(scale: number): number {
+  switch (scale) {
+    case 0: return 0;
+    case 1: return 25;
+    case 2: return 50;
+    case 3: return 75;
+    case 4: return 95;
+    case 5: return 100;
+    default: return Math.min(Math.max((scale / 5) * 100, 0), 100);
+  }
+}
+
 export function getTransactionWastePercentage(t: Transaction): number {
   if (t.comstockScale !== undefined && t.comstockScale !== null) {
-    return (t.comstockScale / 5) * 100;
+    return getComstockPercentage(t.comstockScale);
   }
   const totalWeight = (t.wasteWeight || 0) + (t.consumptionWeight || 0);
   if (totalWeight > 0) {
     return ((t.wasteWeight || 0) / totalWeight) * 100;
   }
   return 0;
+}
+
+/**
+ * Menentukan Hari Siklus Menu (1-10) untuk sebuah transaksi:
+ * 1. Prioritas 1: t.cycleDay yang tersimpan langsung pada dokumen transaksi.
+ * 2. Prioritas 2: cycleDay dari menu yang berelasi (t.menuId).
+ * 3. Prioritas 3: Pemetaan kalender siklus 10 hari rumah sakit berdasarkan tanggal transaksi (tgl 1-10=H1-H10, 11-20=H1-H10, 21-30=H1-H10, 31=H1).
+ */
+export function getTransactionCycleDay(t: Transaction, menus?: any[]): number {
+  if (t.cycleDay && typeof t.cycleDay === 'number' && t.cycleDay >= 1 && t.cycleDay <= 10) {
+    return t.cycleDay;
+  }
+  if (t.menuId && menus && menus.length > 0) {
+    const matchedMenu = menus.find(m => m.id === t.menuId);
+    if (matchedMenu && matchedMenu.cycleDay) {
+      return matchedMenu.cycleDay;
+    }
+  }
+  if (t.timestamp) {
+    try {
+      const d = t.timestamp instanceof Date ? t.timestamp : (t.timestamp?.toDate ? t.timestamp.toDate() : new Date(t.timestamp));
+      const dayOfMonth = d.getDate();
+      if (dayOfMonth === 31) return 1;
+      return ((dayOfMonth - 1) % 10) + 1;
+    } catch (e) {
+      return 1;
+    }
+  }
+  return 1;
+}
+
+export interface PatientAssessmentDetail {
+  id: string;
+  mealTime: string;
+  foodType: string;
+  percentage: number;
+  comstockScale?: number | null;
+  wasteWeight: number;
+  servedWeight: number;
+  dateStr: string;
+  reason?: string | null;
+}
+
+export interface PatientWasteBreakdown {
+  patientKey: string;
+  patientName: string;
+  medicalRecordNumber: string;
+  avgWastePercentage: number;
+  txCount: number;
+  assessments: PatientAssessmentDetail[];
 }
 
 export interface PatientRecapItem {
@@ -71,13 +167,6 @@ export function calculateCumulativeWasteFromRecaps(patientRecaps: { wastePercent
   };
 }
 
-export interface PatientWasteBreakdown {
-  patientName: string;
-  medicalRecordNumber: string;
-  avgWastePercentage: number;
-  txCount: number;
-}
-
 /**
  * Menghitung rekapitulasi kumulatif (%) langsung dari array transaksi.
  * Otomatis mengelompokkan per pasien terlebih dahulu lalu menghitung rata-rata kumulatifnya.
@@ -97,36 +186,72 @@ export function calculateCumulativeWasteFromTransactions(txs: Transaction[]): {
     };
   }
 
-  const patientMap = new Map<string, { patientName: string; medicalRecordNumber: string; totalPctSum: number; count: number; totalWaste: number; totalServed: number }>();
+  const patientMap = new Map<string, {
+    patientKey: string;
+    patientName: string;
+    medicalRecordNumber: string;
+    totalPctSum: number;
+    count: number;
+    totalWaste: number;
+    totalServed: number;
+    assessments: PatientAssessmentDetail[];
+  }>();
 
   txs.forEach(t => {
-    const key = (t.medicalRecordNumber || t.patientName || 'Unknown').trim().toLowerCase();
+    const key = getPatientKey(t);
     const existing = patientMap.get(key);
     const pct = getTransactionWastePercentage(t);
     const stdW = (t.wasteWeight + t.consumptionWeight) || 400;
 
+    let dateStr = '-';
+    if (t.timestamp) {
+      try {
+        const d = t.timestamp instanceof Date ? t.timestamp : (t.timestamp.toDate ? t.timestamp.toDate() : new Date(t.timestamp));
+        dateStr = d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+      } catch (e) {
+        dateStr = '-';
+      }
+    }
+
+    const assessmentItem: PatientAssessmentDetail = {
+      id: t.id,
+      mealTime: t.mealTime || 'makan_siang',
+      foodType: t.foodType || 'Makanan Pokok',
+      percentage: pct,
+      comstockScale: t.comstockScale,
+      wasteWeight: t.wasteWeight || 0,
+      servedWeight: stdW,
+      dateStr,
+      reason: t.reason || null
+    };
+
     if (!existing) {
       patientMap.set(key, {
+        patientKey: key,
         patientName: t.patientName || 'Pasien Tanpa Nama',
         medicalRecordNumber: t.medicalRecordNumber || '-',
         totalPctSum: pct,
         count: 1,
         totalWaste: t.wasteWeight || 0,
-        totalServed: stdW
+        totalServed: stdW,
+        assessments: [assessmentItem]
       });
     } else {
       existing.totalPctSum += pct;
       existing.count += 1;
       existing.totalWaste += (t.wasteWeight || 0);
       existing.totalServed += stdW;
+      existing.assessments.push(assessmentItem);
     }
   });
 
   const patientBreakdown: PatientWasteBreakdown[] = Array.from(patientMap.values()).map(p => ({
+    patientKey: p.patientKey,
     patientName: p.patientName,
     medicalRecordNumber: p.medicalRecordNumber,
     avgWastePercentage: p.count > 0 ? p.totalPctSum / p.count : 0,
-    txCount: p.count
+    txCount: p.count,
+    assessments: p.assessments
   }));
 
   const totalPatients = patientBreakdown.length;
@@ -185,7 +310,7 @@ export function groupTransactionsByPatient(txs: Transaction[]): GroupedPatient[]
   }>();
 
   txs.forEach(t => {
-    const rawKey = (t.medicalRecordNumber || t.patientName || 'unnamed').trim().toLowerCase();
+    const rawKey = getPatientKey(t);
     const existing = map.get(rawKey);
     const tDate = t.timestamp || null;
 

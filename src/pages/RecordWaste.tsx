@@ -9,6 +9,9 @@ import { motion, AnimatePresence } from 'motion/react';
 import confetti from 'canvas-confetti';
 import { format } from 'date-fns';
 import ComstockAnimation from '../components/ComstockAnimation';
+import DietSelect from '../components/DietSelect';
+import { saveCustomDiet } from '../constants/dietOptions';
+import { getComstockPercentage } from '../lib/recap';
 
 export default function RecordWaste() {
   const { profile, setAssignedWard } = useAuth();
@@ -30,8 +33,8 @@ export default function RecordWaste() {
   const [wardName, setWardName] = useState('');
   const [roomNumber, setRoomNumber] = useState('');
   const [staffInCharge, setStaffInCharge] = useState('');
-  const [dietType, setDietType] = useState('Biasa');
-  const [customDietType, setCustomDietType] = useState('');
+  const [dietType, setDietType] = useState('Diet Biasa (Nasi)');
+  const [knownDiets, setKnownDiets] = useState<string[]>([]);
   const [wardId, setWardId] = useState(profile?.assignedWardId || '');
   const [cycleDay, setCycleDay] = useState<number>(1);
   const [mealTime, setMealTime] = useState<MealTime>('makan_siang');
@@ -196,10 +199,18 @@ export default function RecordWaste() {
 
   useEffect(() => {
     const fetchData = async () => {
-      const menuSnap = await getDocs(query(collection(db, 'menus'), orderBy('cycleDay')));
-      setMenus(menuSnap.docs.map(d => ({ id: d.id, ...d.data() } as Menu)));
-      const wardSnap = await getDocs(query(collection(db, 'wards'), orderBy('name')));
-      setWards(wardSnap.docs.map(d => ({ id: d.id, ...d.data() } as Ward)));
+      try {
+        const menuSnap = await getDocs(query(collection(db, 'menus'), orderBy('cycleDay')));
+        setMenus(menuSnap.docs.map(d => ({ id: d.id, ...d.data() } as Menu)));
+        const wardSnap = await getDocs(query(collection(db, 'wards'), orderBy('name')));
+        setWards(wardSnap.docs.map(d => ({ id: d.id, ...d.data() } as Ward)));
+
+        const txSnap = await getDocs(query(collection(db, 'transactions'), orderBy('timestamp', 'desc')));
+        const existingDiets = txSnap.docs.map(d => d.data().dietType).filter(Boolean);
+        setKnownDiets(existingDiets);
+      } catch (err) {
+        console.warn('Error fetching initial data:', err);
+      }
     };
     fetchData();
   }, []);
@@ -279,10 +290,14 @@ export default function RecordWaste() {
     try {
       const selectedWardObj = wards.find(w => w.id === wardId);
       const finalWardName = wardName || selectedWardObj?.name || wardId;
+      const finalDiet = dietType.trim() || 'Diet Biasa (Nasi)';
+
+      // Simpan diet kustom agar langsung menjadi bagian opsi dropdown berikutnya
+      saveCustomDiet(finalDiet);
 
       const promises = activeRecords.map(([fType, data]) => {
         const stdW = parseFloat(data.standardWeight) || 100;
-        const wasteWeight = data.comstockScale !== null ? (stdW * (data.comstockScale / 5)) : 0;
+        const wasteWeight = data.comstockScale !== null ? (stdW * (getComstockPercentage(data.comstockScale) / 100)) : 0;
         const consumptionWeight = stdW - wasteWeight;
 
         return addDoc(collection(db, 'transactions'), {
@@ -294,10 +309,11 @@ export default function RecordWaste() {
           wardName: finalWardName,
           roomNumber: roomNumber || '-',
           staffInCharge: staffInCharge || '-',
-          dietType: dietType === 'Lainnya' ? (customDietType || 'Lainnya') : (dietType || 'Biasa'),
+          dietType: finalDiet,
           mealTime: mealTime,
           foodType: fType, // e.g., 'Makanan Pokok', 'Lauk Hewani', etc.
           menuId: menuId || 'manual',
+          cycleDay: Number(cycleDay) || 1,
           comstockScale: data.comstockScale,
           wasteWeight,
           consumptionWeight,
@@ -305,12 +321,13 @@ export default function RecordWaste() {
           staffId: profile.id,
           staffName: profile.name,
           timestamp: serverTimestamp()
-        }).catch(err => {
-          handleFirestoreError(err, OperationType.CREATE, 'transactions');
         });
       });
 
       await Promise.all(promises);
+
+      // Refresh known diets
+      setKnownDiets(prev => Array.from(new Set([...prev, finalDiet])));
 
       setShowSuccess(true);
       confetti({
@@ -325,6 +342,7 @@ export default function RecordWaste() {
       }, 2000);
     } catch (err: any) {
       console.error('Error adding document: ', err);
+      handleFirestoreError(err, OperationType.CREATE, 'transactions');
       setError(err.message || 'Gagal menyimpan data sisa. Pastikan koneksi internet stabil.');
     } finally {
       setIsSubmitting(false);
@@ -338,9 +356,8 @@ export default function RecordWaste() {
     setPatientGender('L');
     setWardName('');
     setRoomNumber('');
+    setDietType('Diet Biasa (Nasi)');
     setStaffInCharge('');
-    setDietType('Biasa');
-    setCustomDietType('');
     // Ward is kept for session persistence
     setMenuId('');
     setFoodItems('');
@@ -534,34 +551,13 @@ export default function RecordWaste() {
                   </div>
                   <div className="space-y-1">
                     <label className="text-[10px] font-bold text-slate-700 uppercase tracking-widest ml-1">Jenis Diet</label>
-                    <div className="space-y-2">
-                      <select
-                        value={dietType}
-                        onChange={(e) => setDietType(e.target.value)}
-                        className="w-full px-4 py-4 rounded-2xl border border-slate-300/80 bg-white outline-none focus:ring-2 focus:ring-emerald-100 font-bold text-slate-800"
-                      >
-                        <option value="Biasa">Diet Biasa (Nasi)</option>
-                        <option value="Lunak">Diet Lunak (Bubur / Tim)</option>
-                        <option value="Saring">Diet Saring</option>
-                        <option value="Cair">Diet Cair</option>
-                        <option value="RG (Rendah Garam)">RG (Rendah Garam)</option>
-                        <option value="DM (Diabetes Melitus)">DM (Diabetes Melitus)</option>
-                        <option value="RP (Rendah Protein)">RP (Rendah Protein)</option>
-                        <option value="DJ (Diet Jantung)">DJ (Diet Jantung)</option>
-                        <option value="DH (Diet Hati)">DH (Diet Hati)</option>
-                        <option value="DL (Diet Lambung)">DL (Diet Lambung)</option>
-                        <option value="Lainnya">Lainnya (Ketik Manual)</option>
-                      </select>
-                      {dietType === 'Lainnya' && (
-                        <input
-                          type="text"
-                          value={customDietType}
-                          onChange={(e) => setCustomDietType(e.target.value)}
-                          placeholder="Tulis jenis diet khusus pasien..."
-                          className="w-full px-4 py-3 rounded-2xl border border-emerald-300 bg-emerald-50/50 outline-none focus:ring-2 focus:ring-emerald-200 font-bold text-slate-800 text-sm"
-                        />
-                      )}
-                    </div>
+                    <DietSelect
+                      id="record-waste-diet-select"
+                      value={dietType}
+                      onChange={setDietType}
+                      knownTransactionDiets={knownDiets}
+                      placeholder="Pilih atau ketik jenis diet..."
+                    />
                   </div>
                 </div>
 
