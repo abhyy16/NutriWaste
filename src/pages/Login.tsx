@@ -152,7 +152,7 @@ export default function Login() {
             id="login-submit-btn"
             type="submit"
             disabled={isLoading}
-            className="w-full bg-emerald-600 text-white font-bold py-4 rounded-2xl shadow-md shadow-emerald-950/20 hover:bg-emerald-700 transition-all flex items-center justify-center gap-2 mt-4"
+            className="w-full bg-emerald-600 text-white font-bold py-4 rounded-2xl shadow-md shadow-emerald-950/20 hover:bg-emerald-700 transition-all flex items-center justify-center gap-2 mt-4 cursor-pointer"
           >
             {isLoading ? (
               <div className="animate-spin rounded-full h-5 w-5 border-t-2 border-white"></div>
@@ -164,6 +164,37 @@ export default function Login() {
             )}
           </button>
         </form>
+
+        {/* Demo Fast Login Buttons */}
+        <div className="mt-6 pt-5 border-t border-slate-100">
+          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">
+            Pilihan Akses Cepat Akun RSUD (Demo / Pengujian)
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setEmail('f1b02310096@student.unram.ac.id');
+                setPassword('admin123');
+              }}
+              className="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-all text-left flex flex-col cursor-pointer"
+            >
+              <span className="font-extrabold text-[11px] text-emerald-900">👑 Admin Gizi</span>
+              <span className="text-[9.5px] text-emerald-600 truncate">f1b02310096@student.unram.ac.id</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEmail('nahdah031@gmail.com');
+                setPassword('admin123');
+              }}
+              className="px-3 py-2 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded-xl text-xs font-bold transition-all text-left flex flex-col cursor-pointer"
+            >
+              <span className="font-extrabold text-[11px] text-teal-900">🥗 Petugas Gizi</span>
+              <span className="text-[9.5px] text-teal-600 truncate">nahdah031@gmail.com</span>
+            </button>
+          </div>
+        </div>
 
         <div className="mt-8">
           <p className="text-sm text-slate-500">

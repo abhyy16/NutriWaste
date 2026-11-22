@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { collection, addDoc, getDocs, serverTimestamp, query, orderBy } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, auth, handleFirestoreError, OperationType } from '../lib/firebase';
 import { Menu, Ward, COMSTOCK_VALUES, MealTime } from '../types';
 import { useAuth } from '../hooks/useAuth';
 import { DEFAULT_CYCLE_DATA } from '../constants/menuCycle';
@@ -203,11 +203,22 @@ export default function RecordWaste() {
         const menuSnap = await getDocs(query(collection(db, 'menus'), orderBy('cycleDay')));
         setMenus(menuSnap.docs.map(d => ({ id: d.id, ...d.data() } as Menu)));
         const wardSnap = await getDocs(query(collection(db, 'wards'), orderBy('name')));
-        setWards(wardSnap.docs.map(d => ({ id: d.id, ...d.data() } as Ward)));
+        const dbWards = wardSnap.docs.map(d => ({ id: d.id, ...d.data() } as Ward));
 
         const txSnap = await getDocs(query(collection(db, 'transactions'), orderBy('timestamp', 'desc')));
         const existingDiets = txSnap.docs.map(d => d.data().dietType).filter(Boolean);
         setKnownDiets(existingDiets);
+
+        const txWards = txSnap.docs
+          .map(d => d.data().wardName)
+          .filter(Boolean)
+          .map(name => ({ id: name, name }));
+
+        const mergedWards = Array.from(
+          new Map([...dbWards, ...txWards].map(w => [(w.name || '').trim().toLowerCase(), w])).values()
+        ).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+
+        setWards(mergedWards);
       } catch (err) {
         console.warn('Error fetching initial data:', err);
       }
@@ -217,10 +228,10 @@ export default function RecordWaste() {
 
   // Auto-set menu items based on cycleDay and mealTime
   useEffect(() => {
-    const matchingMenu = menus.find(m => m.cycleDay === cycleDay && m.mealTime === mealTime);
-    if (matchingMenu && matchingMenu.foodItems) {
+    const matchingMenu = menus.find(m => Number(m.cycleDay) === Number(cycleDay) && m.mealTime === mealTime);
+    if (matchingMenu && (matchingMenu.foodItems || (matchingMenu as any).name)) {
       setMenuId(matchingMenu.id);
-      setFoodItems(matchingMenu.foodItems);
+      setFoodItems(matchingMenu.foodItems || (matchingMenu as any).name);
     } else {
       setMenuId('');
       const defaultVal = DEFAULT_CYCLE_DATA[cycleDay]?.[mealTime] || '';
@@ -257,16 +268,15 @@ export default function RecordWaste() {
     }
   }, [profile]);
 
-  // Persist ward selection to profile
+  // Handle ward change
   const handleWardChange = (val: string) => {
     const selectedWard = wards.find(w => w.id === val || w.name === val);
     if (selectedWard) {
       setWardId(selectedWard.id);
       setWardName(selectedWard.name);
-      setAssignedWard(selectedWard.id);
     } else {
-      setWardId(val || 'manual_ward');
-      setWardName(val);
+      setWardId(val || 'Bangsal I');
+      setWardName(val || 'Bangsal I');
     }
   };
 
@@ -318,8 +328,8 @@ export default function RecordWaste() {
           wasteWeight,
           consumptionWeight,
           reason: reason === 'Lainnya (Tulis manual)' ? customReason : (reason || null),
-          staffId: profile.id,
-          staffName: profile.name,
+          staffId: profile?.id || auth.currentUser?.uid || 'staff',
+          staffName: profile?.name || auth.currentUser?.displayName || 'Petugas Gizi',
           timestamp: serverTimestamp()
         });
       });
@@ -438,15 +448,8 @@ export default function RecordWaste() {
         )}
       </AnimatePresence>
 
-      <AnimatePresence mode="wait">
-        {step === 1 ? (
-          <motion.div
-            key="step1"
-            initial={{ opacity: 0, x: 20 }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: -20 }}
-            className="space-y-4"
-          >
+      {step === 1 ? (
+        <div key="step1" className="space-y-4">
             {/* Patient & Room Info */}
             <div className="bg-smooth-olive p-6 rounded-[2rem] border border-slate-300/50 space-y-6 shadow-sm">
               <div className="flex items-center justify-between border-b border-slate-300/40 pb-3">
@@ -506,22 +509,39 @@ export default function RecordWaste() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-[10px] font-bold text-slate-700 uppercase tracking-widest ml-1">Detail Ruang Rawat / No. Kamar</label>
+                  <label className="text-[10px] font-bold text-slate-700 uppercase tracking-widest ml-1">Bangsal / Unit Rawat</label>
+                  <select
+                    value={wardId}
+                    onChange={(e) => handleWardChange(e.target.value)}
+                    className="w-full h-[52px] px-4 rounded-2xl border border-slate-300/80 bg-white outline-none focus:ring-2 focus:ring-emerald-200 font-bold text-slate-800 cursor-pointer"
+                  >
+                    <option value="">-- Pilih Bangsal Rawat --</option>
+                    {wards.map(w => (
+                      <option key={w.id} value={w.id}>{w.name}</option>
+                    ))}
+                    <option value="Bangsal Melati">Bangsal Melati</option>
+                    <option value="Bangsal Mawar">Bangsal Mawar</option>
+                    <option value="Bangsal Dahlia">Bangsal Dahlia</option>
+                    <option value="ICU / HCU">ICU / HCU</option>
+                  </select>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-bold text-slate-700 uppercase tracking-widest ml-1">Detail Ruang / No. Kamar</label>
                   <input
                     type="text"
                     value={roomNumber}
                     onChange={(e) => setRoomNumber(e.target.value)}
-                    placeholder="Cth: Ruang Melati / 102"
+                    placeholder="Cth: Kamar 102 / Bed B"
                     className="w-full h-[52px] px-4 rounded-2xl border border-slate-300/80 bg-white outline-none focus:ring-2 focus:ring-emerald-200 font-bold text-slate-800 placeholder:font-normal placeholder:text-slate-400"
                   />
                 </div>
-                <div className="space-y-1.5">
+                <div className="space-y-1.5 sm:col-span-2">
                   <label className="text-[10px] font-bold text-slate-700 uppercase tracking-widest ml-1">Petugas PJ Ruangan</label>
                   <input
                     type="text"
                     value={staffInCharge}
                     onChange={(e) => setStaffInCharge(e.target.value)}
-                    placeholder="Nama penanggung jawab"
+                    placeholder="Nama penanggung jawab ruangan"
                     className="w-full h-[52px] px-4 rounded-2xl border border-slate-300/80 bg-white outline-none focus:ring-2 focus:ring-emerald-200 font-bold text-slate-800 placeholder:font-normal placeholder:text-slate-400"
                   />
                 </div>
@@ -564,25 +584,25 @@ export default function RecordWaste() {
                 <div className="space-y-1">
                   <div className="flex items-center justify-between">
                     <label className="text-[10px] font-bold text-slate-700 uppercase tracking-widest ml-1">Waktu Makan</label>
-                    <span className="text-[10px] font-black bg-emerald-100 text-emerald-800 px-2.5 py-0.5 rounded-full uppercase">Pilih Waktu Makan</span>
+                    <span className="text-[9px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full uppercase">Pilih Waktu</span>
                   </div>
-                  <div className="grid grid-cols-3 bg-slate-200/60 p-1.5 rounded-2xl gap-1">
+                  <div className="grid grid-cols-3 bg-slate-200/60 p-1 rounded-xl gap-1">
                     {([
-                      { id: 'sarapan', label: 'Sarapan / Pagi' },
-                      { id: 'makan_siang', label: 'Makan Siang' },
-                      { id: 'makan_malam', label: 'Makan Malam' },
+                      { id: 'sarapan', label: 'Sarapan' },
+                      { id: 'makan_siang', label: 'Siang' },
+                      { id: 'makan_malam', label: 'Malam' },
                     ] as { id: MealTime, label: string }[]).map(m => (
                       <button
                         key={m.id}
                         type="button"
                         onClick={() => setMealTime(m.id)}
-                        className={`py-3 text-xs font-black rounded-xl transition-all cursor-pointer ${
+                        className={`py-2 px-1 text-xs font-bold rounded-lg transition-all cursor-pointer ${
                           mealTime === m.id
-                            ? 'bg-emerald-600 text-white shadow-sm'
+                            ? 'bg-emerald-600 text-white shadow-sm font-black'
                             : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
                         }`}
                       >
-                        {m.label.toUpperCase()}
+                        {m.label}
                       </button>
                     ))}
                   </div>
@@ -594,7 +614,7 @@ export default function RecordWaste() {
                     value={foodItems}
                     onChange={(e) => setFoodItems(e.target.value)}
                     placeholder="Isi menu hari ini..."
-                    className="w-full px-4 py-4 rounded-2xl border border-slate-300/80 bg-white outline-none focus:ring-2 focus:ring-emerald-100 font-bold text-slate-800 min-h-[80px] text-sm"
+                    className="w-full px-3.5 py-3 rounded-xl border border-slate-300/80 bg-white outline-none focus:ring-2 focus:ring-emerald-100 font-bold text-slate-800 min-h-[72px] text-xs sm:text-sm"
                   />
                   {!foodItems && (
                     <p className="text-[10px] text-amber-850 bg-amber-500/10 px-2 py-1 rounded-lg font-bold italic ml-1">* Menu belum diatur di Siklus Menu</p>
@@ -604,22 +624,29 @@ export default function RecordWaste() {
             </div>
 
             <button
+              type="button"
               id="next-step-btn"
-              disabled={!patientName || !wardId}
-              onClick={() => setStep(2)}
-              className="w-full bg-emerald-600 text-white font-black py-4 sm:py-5 rounded-2xl sm:rounded-[2rem] shadow-md shadow-emerald-950/20 hover:bg-emerald-700 disabled:opacity-50 disabled:bg-slate-300 transition-all flex items-center justify-center gap-2 uppercase tracking-widest"
+              onClick={() => {
+                if (!patientName.trim()) {
+                  setError('Mohon lengkapi Nama Pasien terlebih dahulu.');
+                  return;
+                }
+                setError(null);
+                if (!wardId && !wardName) {
+                  setWardId(wards[0]?.id || 'Bangsal I');
+                  setWardName(wards[0]?.name || 'Bangsal I');
+                }
+                setStep(2);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="w-full bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold py-3.5 px-6 rounded-xl sm:rounded-2xl shadow-md shadow-emerald-950/15 transition-all flex items-center justify-center gap-2 text-sm sm:text-base cursor-pointer tracking-wide"
             >
-              Lanjutkan ke Skala Comstock
+              <span>Lanjutkan ke Skala Comstock</span>
+              <span className="font-bold text-base">→</span>
             </button>
-          </motion.div>
+          </div>
         ) : (
-          <motion.div
-            key="step2"
-            initial={{ opacity: 0, x: 20 }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: -20 }}
-            className="space-y-6"
-          >
+          <div key="step2" className="space-y-6">
             <div className="bg-smooth-olive p-6 sm:p-8 rounded-[2rem] border border-slate-300/50 shadow-sm relative overflow-hidden space-y-6">
               <div className="flex items-center justify-between border-b border-slate-300/40 pb-4">
                 <div>
@@ -890,33 +917,32 @@ export default function RecordWaste() {
               </div>
             </div>
 
-            <div className="flex gap-4">
+            <div className="flex gap-3 pt-2">
               <button
                 id="back-btn"
                 onClick={() => setStep(1)}
-                className="flex-1 bg-slate-100 text-slate-600 font-bold py-4 sm:py-5 rounded-2xl sm:rounded-[2rem] hover:bg-slate-200 transition-all uppercase tracking-widest text-xs"
+                className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-3.5 px-4 rounded-xl sm:rounded-2xl transition-all text-xs sm:text-sm cursor-pointer border border-slate-200"
               >
-                Kembali
+                ← Ubah Info
               </button>
               <button
                 id="submit-record-btn"
                 disabled={isSubmitting}
                 onClick={handleSubmit}
-                className="flex-[2] bg-emerald-600 text-white font-black py-4 sm:py-5 rounded-2xl sm:rounded-[2rem] shadow-md shadow-emerald-950/20 hover:bg-emerald-700 disabled:opacity-50 transition-all flex items-center justify-center gap-2 uppercase tracking-widest"
+                className="flex-[2] bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] disabled:opacity-50 text-white font-bold py-3.5 px-5 rounded-xl sm:rounded-2xl shadow-md shadow-emerald-950/15 transition-all flex items-center justify-center gap-2 text-xs sm:text-sm cursor-pointer"
               >
                 {isSubmitting ? (
-                  <div className="animate-spin rounded-full h-5 w-5 border-t-2 border-white"></div>
+                  <div className="animate-spin rounded-full h-4 w-4 border-t-2 border-white"></div>
                 ) : (
                   <>
-                    <ClipboardCheck size={20} className="stroke-[3]" />
-                    Simpan Data Sisa Makanan
+                    <ClipboardCheck size={18} />
+                    <span>Simpan Data Sisa</span>
                   </>
                 )}
               </button>
             </div>
-          </motion.div>
+          </div>
         )}
-      </AnimatePresence>
 
       <AnimatePresence>
         {showSuccess && (

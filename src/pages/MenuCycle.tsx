@@ -44,7 +44,7 @@ export default function MenuCycle() {
   }
 
   const [cycleData, setCycleData] = useState<Record<number, Record<string, CycleCell>>>({});
-  const [days, setDays] = useState<number[]>([1, 2, 3, 4, 5, 6, 7]);
+  const [days, setDays] = useState<number[]>([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   const [activeDay, setActiveDay] = useState<number>(1);
   const [viewMode, setViewMode] = useState<'card' | 'table'>('card');
   const [loading, setLoading] = useState(true);

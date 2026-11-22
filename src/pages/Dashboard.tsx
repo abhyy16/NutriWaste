@@ -16,7 +16,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { format, subDays, startOfDay, endOfDay } from 'date-fns';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
-import { calculateCumulativeWasteFromTransactions, getTransactionWastePercentage, groupTransactionsByPatient, GroupedPatient } from '../lib/recap';
+import { calculateCumulativeWasteFromTransactions, getTransactionWastePercentage, groupTransactionsByPatient, GroupedPatient, parseTimestampToDate, getComstockPercentage } from '../lib/recap';
 
 interface EditingGroupState {
   patientKey: string;
@@ -52,6 +52,7 @@ export default function Dashboard() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const [selectedWard, setSelectedWard] = useState<string>('all');
+  const [selectedMonth, setSelectedMonth] = useState<string>(format(new Date(), 'yyyy-MM'));
   const [showAllHistoryModal, setShowAllHistoryModal] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -97,17 +98,20 @@ export default function Dashboard() {
     // Real-time listener for transactions
     const q = query(collection(db, 'transactions'));
     const unsubTransactions = onSnapshot(q, (snap) => {
-      const txs = snap.docs.map(d => ({ 
-        id: d.id, 
-        ...d.data(),
-        timestamp: d.data().timestamp?.toDate() 
-      } as Transaction)).sort((a, b) => (b.timestamp?.getTime() || 0) - (a.timestamp?.getTime() || 0));
+      const txs = snap.docs.map(d => {
+        const data = d.data();
+        return { 
+          id: d.id, 
+          ...data,
+          timestamp: parseTimestampToDate(data.timestamp) 
+        } as Transaction;
+      }).sort((a, b) => (b.timestamp?.getTime() || 0) - (a.timestamp?.getTime() || 0));
       
       setTransactions(txs);
       setLoading(false);
     }, (err) => {
+      console.warn('Realtime transactions sync warning:', err);
       setError(err.message || 'Gagal menyinkronkan data.');
-      handleFirestoreError(err, OperationType.GET, 'transactions');
       setLoading(false);
     });
 
@@ -140,7 +144,7 @@ export default function Dashboard() {
     try {
       setError(null);
       const weight = 400; // Standard fallback
-      const wasteWeight = weight * (editingTx.comstockScale / 5);
+      const wasteWeight = weight * (getComstockPercentage(editingTx.comstockScale) / 100);
       const consumptionWeight = weight - wasteWeight;
       const selectedWard = wards.find(w => w.id === editingTx.wardId);
 
@@ -225,7 +229,7 @@ export default function Dashboard() {
       await Promise.all(categories.map(async (cat) => {
         const itemData = editingGroup.itemsMap[cat];
         const weight = 400;
-        const wasteWeight = weight * (itemData.comstockScale / 5);
+        const wasteWeight = weight * (getComstockPercentage(itemData.comstockScale) / 100);
         const consumptionWeight = weight - wasteWeight;
         const finalReason = editingGroup.sharedReason || itemData.reason || null;
 
@@ -271,15 +275,72 @@ export default function Dashboard() {
     }
   };
 
-  // Logical Helpers - Perhitungan Rekapitulasi Sisa Makanan Pasien
-  const displayedTransactions = transactions.filter(t => (selectedWard === 'all' || t.wardId === selectedWard) && t.foodType !== 'Semua (Komposit)');
+  // Dynamically consolidate all wards from collection and transactions
+  const wardMap = new Map<string, { id: string; name: string }>();
+  wards.forEach(w => {
+    if (w.name?.trim()) wardMap.set(w.name.trim().toLowerCase(), { id: w.id, name: w.name.trim() });
+  });
+  transactions.forEach(t => {
+    if (t.wardName?.trim()) {
+      const key = t.wardName.trim().toLowerCase();
+      if (!wardMap.has(key)) {
+        wardMap.set(key, { id: t.wardId || t.wardName.trim(), name: t.wardName.trim() });
+      }
+    }
+  });
+  const allWards: { id: string; name: string }[] = Array.from(wardMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+
+  const selectedWardObj = allWards.find(w => w.id === selectedWard);
+
+  const formatIndonesianMonth = (monthStr: string) => {
+    if (!monthStr || monthStr === 'all') return 'Semua Periode';
+    const parts = monthStr.split('-');
+    if (parts.length !== 2) return monthStr;
+    const monthNames = [
+      'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+      'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+    ];
+    const monthIndex = parseInt(parts[1], 10) - 1;
+    return `${monthNames[monthIndex] || parts[1]} ${parts[0]}`;
+  };
+
+  const availableMonths = Array.from(new Set(
+    transactions.map(t => t.timestamp ? format(t.timestamp, 'yyyy-MM') : null).filter(Boolean) as string[]
+  )).sort().reverse();
+  const currentMonthStr = format(new Date(), 'yyyy-MM');
+  if (!availableMonths.includes(currentMonthStr)) {
+    availableMonths.unshift(currentMonthStr);
+  }
+
+  // Logical Helpers - Sinkronisasi Penuh dengan Halaman Laporan (Filter Bulan & Bangsal)
+  const monthTransactions = transactions.filter(t => {
+    if (selectedMonth === 'all') return true;
+    if (!t.timestamp) return true;
+    try {
+      return format(t.timestamp, 'yyyy-MM') === selectedMonth;
+    } catch {
+      return true;
+    }
+  });
+
+  const displayedTransactions = monthTransactions.filter(t => {
+    if (t.foodType === 'Semua (Komposit)') return false;
+    if (selectedWard === 'all') return true;
+    return t.wardId === selectedWard || 
+      (selectedWardObj && (t.wardName || '').trim().toLowerCase() === selectedWardObj.name.toLowerCase());
+  });
 
   // Rekapitulasi (%) = (Total Kumulatif Sisa Makanan Pasien / Jumlah Pasien)
   const { overallWastePercentage: avgWaste, totalPatients } = calculateCumulativeWasteFromTransactions(displayedTransactions);
 
   // Chart Data: Waste by Day (Last 7 Days)
+  // Determine reference date: use today if transactions exist today, otherwise latest recorded transaction date
+  const hasTodayTx = displayedTransactions.some(t => t.timestamp && format(t.timestamp, 'yyyy-MM-dd') === format(new Date(), 'yyyy-MM-dd'));
+  const latestTxDate = displayedTransactions.find(t => t.timestamp)?.timestamp;
+  const baseChartDate = hasTodayTx ? new Date() : (latestTxDate || new Date());
+
   const last7DaysData = Array.from({ length: 7 }).map((_, i) => {
-    const date = subDays(new Date(), i);
+    const date = subDays(baseChartDate, i);
     const dayTransactions = displayedTransactions.filter(t => 
       t.timestamp && format(t.timestamp, 'yyyy-MM-dd') === format(date, 'yyyy-MM-dd')
     );
@@ -334,144 +395,199 @@ export default function Dashboard() {
   if (loading) return null;
 
   return (
-    <div className="space-y-8 pb-12">
+    <div className="space-y-6 sm:space-y-8 pb-32 sm:pb-16 min-w-0 max-w-full overflow-x-hidden">
       <AnimatePresence>
         {error && (
           <motion.div
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            className="fixed top-24 left-1/2 -translate-x-1/2 z-[100] w-full max-w-md p-4 bg-red-50 border border-red-200 text-red-600 rounded-2xl flex items-center gap-3 text-sm font-bold shadow-2xl"
+            className="fixed top-20 sm:top-24 left-1/2 -translate-x-1/2 z-[100] w-[calc(100%-2rem)] max-w-md p-4 bg-red-50 border border-red-200 text-red-600 rounded-2xl flex items-center gap-3 text-sm font-bold shadow-2xl"
           >
-            <div className="bg-red-100 p-2 rounded-xl">
+            <div className="bg-red-100 p-2 rounded-xl shrink-0">
               <AlertCircle size={20} />
             </div>
-            <div className="flex-1">
+            <div className="flex-1 min-w-0">
               <p className="truncate">{error}</p>
             </div>
-            <button onClick={() => setError(null)} className="p-1 hover:bg-red-100 rounded-full">
+            <button onClick={() => setError(null)} className="p-1 hover:bg-red-100 rounded-full shrink-0">
               <X size={16} />
             </button>
           </motion.div>
         )}
       </AnimatePresence>
 
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 bg-gradient-to-r from-emerald-950 via-[#064e3b] to-teal-950 p-6 md:p-8 rounded-[2.5rem] border border-emerald-900/40 shadow-xl shadow-emerald-950/20 overflow-hidden relative group">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-5 bg-gradient-to-r from-emerald-950 via-[#064e3b] to-teal-950 p-5 sm:p-6 md:p-8 rounded-2xl sm:rounded-[2.5rem] border border-emerald-900/40 shadow-xl shadow-emerald-950/20 overflow-hidden relative group min-w-0">
         <div className="absolute inset-0 bg-[radial-gradient(circle_at_70%_-20%,rgba(16,185,129,0.15),transparent_60%)] pointer-events-none" />
         <div className="absolute -left-6 -bottom-6 w-32 h-32 bg-emerald-500/10 rounded-full blur-2xl pointer-events-none" />
         
-        <div className="flex items-center gap-4 relative z-10">
-          <Link to="/profile" className="relative group/avatar">
-            <div className="w-18 h-18 rounded-2xl bg-white/10 flex items-center justify-center text-white font-display font-black text-2xl border-2 border-white/20 shadow-lg overflow-hidden group-hover/avatar:ring-4 group-hover/avatar:ring-emerald-500/30 transition-all">
+        <div className="flex items-center gap-3.5 sm:gap-4 relative z-10 min-w-0">
+          <Link to="/profile" className="relative group/avatar shrink-0">
+            <div className="w-14 h-14 sm:w-18 sm:h-18 rounded-2xl bg-white/10 flex items-center justify-center text-white font-display font-black text-xl sm:text-2xl border-2 border-white/20 shadow-lg overflow-hidden group-hover/avatar:ring-4 group-hover/avatar:ring-emerald-500/30 transition-all">
               {profile?.photoURL ? (
                 <img src={profile.photoURL} alt="Profile" className="w-full h-full object-cover" />
               ) : (
                 (profile?.name || 'UN').substring(0, 2).toUpperCase()
               )}
             </div>
-            <div className="absolute -bottom-1 -right-1 p-1.5 bg-emerald-500 text-white rounded-xl border border-emerald-950 shadow">
+            <div className="absolute -bottom-1 -right-1 p-1 bg-emerald-500 text-white rounded-lg sm:rounded-xl border border-emerald-950 shadow">
               <User size={10} strokeWidth={3} />
             </div>
           </Link>
-          <div>
-            <p className="text-xs font-bold text-emerald-400 font-display uppercase tracking-widest leading-none mb-1.5">Selamat Datang,</p>
-            <h2 className="text-2xl font-display font-black text-white leading-tight tracking-tight">{profile?.name}</h2>
-            <div className="flex flex-wrap items-center gap-2 mt-2">
-              <span className="px-2.5 py-0.5 bg-emerald-500/15 border border-emerald-500/20 text-emerald-300 rounded-lg text-[9px] font-extrabold uppercase tracking-widest">{profile?.role || 'Staff'}</span>
+          <div className="min-w-0">
+            <p className="text-[10px] sm:text-xs font-bold text-emerald-400 font-display uppercase tracking-widest leading-none mb-1">Selamat Datang,</p>
+            <h2 className="text-xl sm:text-2xl font-display font-black text-white leading-tight tracking-tight truncate">{profile?.name}</h2>
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mt-1.5 sm:mt-2">
+              <span className="px-2 py-0.5 bg-emerald-500/15 border border-emerald-500/20 text-emerald-300 rounded-lg text-[9px] font-extrabold uppercase tracking-widest">{profile?.role || 'Staff'}</span>
               <span className="text-[10px] text-emerald-200/50 font-bold uppercase tracking-widest">NIP. {profile?.nip || '-'}</span>
             </div>
           </div>
         </div>
         
-        <div className="flex items-center gap-4 relative z-10">
+        <div className="flex items-center gap-3 sm:gap-4 relative z-10 flex-wrap">
           <div className="text-right hidden sm:block">
             <p className="text-[10px] font-black text-emerald-400 uppercase tracking-widest mb-0.5 font-display">{format(new Date(), 'EEEE')}</p>
             <p className="text-sm font-display font-black text-white tracking-wide">{format(new Date(), 'dd MMMM yyyy')}</p>
           </div>
           <div className="w-px h-10 bg-white/10 hidden sm:block mx-2" />
-          <Link to="/record" className="px-7 py-3.5 bg-gradient-to-r from-emerald-400 to-teal-500 text-slate-950 rounded-2xl font-display font-extrabold text-sm tracking-wide flex items-center gap-2 px-6 py-4 bg-emerald-600 hover:scale-[1.03] active:scale-[0.98] hover:shadow-lg hover:shadow-emerald-950/20 transition-all duration-300">
-            <Utensils size={16} strokeWidth={3} />
+          <Link to="/record" className="w-full sm:w-auto px-5 py-3 sm:px-6 sm:py-3.5 bg-gradient-to-r from-emerald-400 to-teal-500 text-slate-950 rounded-xl sm:rounded-2xl font-display font-extrabold text-xs sm:text-sm tracking-wide flex items-center justify-center gap-2 hover:scale-[1.02] active:scale-[0.98] transition-all shadow-md">
+            <Utensils size={15} strokeWidth={2.5} />
             <span>Input Sisa Makan</span>
           </Link>
         </div>
       </div>
 
-      <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+      {/* Header */}
+      <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 min-w-0">
         <div>
-          <h2 className="text-3xl font-display font-black text-slate-850 tracking-tight">Dashboard</h2>
-          <p className="text-slate-500 text-sm font-semibold">Analisis sisa makanan real-time dan KPI Rumah Sakit</p>
+          <h2 className="text-2xl sm:text-3xl font-display font-black text-slate-850 tracking-tight">Dashboard</h2>
+          <p className="text-slate-500 text-xs sm:text-sm font-semibold">
+            Analisis sisa makanan real-time dan KPI Rumah Sakit • <span className="text-emerald-700 font-bold">{formatIndonesianMonth(selectedMonth)}</span>
+          </p>
         </div>
-        <div className="flex gap-2">
-          <div className="relative">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Periode / Bulan Selector - Sinkronisasi Penuh dengan Halaman Laporan */}
+          <div className="relative flex-1 sm:flex-initial min-w-[145px]">
+            <select
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(e.target.value)}
+              className="w-full appearance-none flex items-center gap-2 pl-9 pr-7 py-2 bg-white border border-slate-200 rounded-xl text-xs sm:text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-all cursor-pointer outline-none focus:ring-2 focus:ring-emerald-100"
+              title="Pilih periode bulan analisis sisa makanan"
+            >
+              <option value="all">Semua Periode</option>
+              {availableMonths.map(m => (
+                <option key={m} value={m}>
+                  {formatIndonesianMonth(m)} {m === currentMonthStr ? '(Bulan Ini)' : ''}
+                </option>
+              ))}
+            </select>
+            <Calendar size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+          </div>
+
+          <div className="relative flex-1 sm:flex-initial min-w-[130px]">
             <select
               value={selectedWard}
               onChange={(e) => setSelectedWard(e.target.value)}
-              className="appearance-none flex items-center gap-2 pl-10 pr-8 py-2 bg-white border border-slate-200 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-50 transition-all cursor-pointer outline-none focus:ring-2 focus:ring-emerald-100"
+              className="w-full appearance-none flex items-center gap-2 pl-9 pr-7 py-2 bg-white border border-slate-200 rounded-xl text-xs sm:text-sm font-semibold text-slate-600 hover:bg-slate-50 transition-all cursor-pointer outline-none focus:ring-2 focus:ring-emerald-100"
             >
               <option value="all">Semua Bangsal</option>
-              {wards.map(w => (
+              {allWards.map(w => (
                 <option key={w.id} value={w.id}>{w.name}</option>
               ))}
             </select>
-            <Filter size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+            <Filter size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
           </div>
           <Link 
             to="/reports"
-            className="flex items-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-xl text-sm font-semibold hover:bg-emerald-700 transition-all shadow-md shadow-emerald-950/20"
+            className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-emerald-700 transition-all shadow-sm"
           >
-            <Download size={16} /> Ekspor Laporan
+            <Download size={14} /> <span>Laporan</span>
           </Link>
           <button
             onClick={() => setShowClearConfirm(true)}
-            className="flex items-center gap-2 px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-sm font-semibold transition-all shadow-sm cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs sm:text-sm font-semibold transition-all shadow-sm cursor-pointer"
             title="Kosongkan seluruh data transaksi"
           >
-            <Trash2 size={16} />
-            <span className="hidden sm:inline">Kosongkan Data</span>
+            <Trash2 size={14} />
+            <span className="hidden sm:inline">Kosongkan</span>
           </button>
         </div>
       </header>
+
+      {/* Empty State Banner if selected month has 0 data but database has historical data */}
+      {displayedTransactions.length === 0 && (
+        <motion.div
+          initial={{ opacity: 0, y: -10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="p-5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm"
+        >
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="p-2.5 bg-amber-100 text-amber-700 rounded-xl shrink-0">
+              <Info size={20} />
+            </div>
+            <div>
+              <p className="font-bold text-sm">
+                Data Sisa Makanan Periode {formatIndonesianMonth(selectedMonth)} Kosong
+              </p>
+              <p className="text-xs text-amber-700 mt-0.5">
+                {transactions.length > 0
+                  ? `Tidak ada transaksi yang tercatat untuk periode ini. Namun terdapat ${transactions.length} catatan pada periode riwayat lain.`
+                  : 'Seluruh database transaksi saat ini kosong. Anda dapat menginput catatan baru melalui menu Input.'}
+              </p>
+            </div>
+          </div>
+          {transactions.length > 0 && selectedMonth !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setSelectedMonth('all')}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition shadow-xs self-start sm:self-auto cursor-pointer shrink-0"
+            >
+              Tampilkan Semua Periode ({transactions.length} Data)
+            </button>
+          )}
+        </motion.div>
+      )}
 
       {/* Stats Grid */}
       <div className="grid grid-cols-2 md:grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6">
         <StatCard 
           title="Avg Waste" 
           value={`${avgWaste.toFixed(0)}%`} 
-          subText="Target: <20%" 
+          subText={selectedMonth === 'all' ? 'Target: <20%' : `${formatIndonesianMonth(selectedMonth)} (Target: <20%)`} 
           icon={TrendingUp} 
           trend={avgWaste > 20 ? 'bad' : 'good'}
         />
         <StatCard 
           title="Records" 
           value={displayedTransactions.length} 
-          subText="30 Days" 
+          subText={selectedMonth === 'all' ? 'Semua Periode' : formatIndonesianMonth(selectedMonth)} 
           icon={Utensils} 
         />
         <StatCard 
           title="Patients" 
           value={totalPatients} 
-          subText="Sensus" 
+          subText="Sensus Pasien" 
           icon={Users} 
         />
         <StatCard 
           title="Alerts" 
           value={menuAlerts.length} 
-          subText="Critical" 
+          subText="Critical (>20%)" 
           icon={AlertTriangle} 
           trend={menuAlerts.length > 0 ? 'bad' : 'neutral'}
         />
       </div>
 
-      <div className="grid lg:grid-cols-3 gap-8">
+      <div className="grid lg:grid-cols-3 gap-6 sm:gap-8 min-w-0">
         {/* Main Chart */}
-        <div className="lg:col-span-2 bg-white p-8 rounded-[2rem] border border-slate-200 shadow-sm">
-          <div className="flex items-center justify-between mb-8">
-            <h3 className="font-bold text-slate-800 text-lg">Analisis Sisa Makanan</h3>
-            <div className="flex items-center gap-2 text-xs font-bold text-slate-400">
-              <Calendar size={14} /> 7 HARI TERAKHIR
+        <div className="lg:col-span-2 bg-white p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-[2rem] border border-slate-200 shadow-sm min-w-0 overflow-hidden">
+          <div className="flex items-center justify-between mb-6 sm:mb-8">
+            <h3 className="font-bold text-slate-800 text-base sm:text-lg">Analisis Sisa Makanan</h3>
+            <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-bold text-slate-400">
+              <Calendar size={13} /> 7 HARI TERAKHIR
             </div>
           </div>
-          <div className="h-[300px]">
+          <div className="h-[260px] sm:h-[300px] w-full min-w-0">
              <ResponsiveContainer width="100%" height="100%">
                <AreaChart data={last7DaysData}>
                   <defs>
@@ -481,8 +597,8 @@ export default function Dashboard() {
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                  <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#94a3b8', fontSize: 12}} dy={10} />
-                  <YAxis axisLine={false} tickLine={false} tick={{fill: '#94a3b8', fontSize: 12}} unit="%" />
+                  <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#94a3b8', fontSize: 11}} dy={10} />
+                  <YAxis axisLine={false} tickLine={false} tick={{fill: '#94a3b8', fontSize: 11}} unit="%" width={35} />
                   <Tooltip 
                     contentStyle={{borderRadius: '16px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)'}} 
                   />
@@ -493,15 +609,15 @@ export default function Dashboard() {
         </div>
 
         {/* Meal Time Distribution */}
-        <div className="bg-white p-8 rounded-[2rem] border border-slate-200 shadow-sm">
-           <h3 className="font-bold text-slate-800 text-lg mb-8">Waste per Waktu Makan</h3>
-           <div className="h-[250px]">
+        <div className="bg-white p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-[2rem] border border-slate-200 shadow-sm min-w-0 overflow-hidden">
+           <h3 className="font-bold text-slate-800 text-base sm:text-lg mb-4 sm:mb-8">Waste per Waktu Makan</h3>
+           <div className="h-[220px] sm:h-[250px] w-full min-w-0">
              <ResponsiveContainer width="100%" height="100%">
                <PieChart>
                  <Pie
                    data={mealTimeData}
-                   innerRadius={60}
-                   outerRadius={80}
+                   innerRadius={55}
+                   outerRadius={75}
                    paddingAngle={5}
                    dataKey="value"
                  >
@@ -513,14 +629,14 @@ export default function Dashboard() {
                </PieChart>
              </ResponsiveContainer>
            </div>
-           <div className="mt-4 space-y-3">
+           <div className="mt-4 space-y-2.5 sm:space-y-3">
              {mealTimeData.map((item, idx) => (
-               <div key={item.name} className="flex items-center justify-between">
+               <div key={item.name} className="flex items-center justify-between text-xs sm:text-sm">
                  <div className="flex items-center gap-2">
-                   <div className="w-3 h-3 rounded-full" style={{ backgroundColor: COLORS[idx] }} />
-                   <span className="text-sm font-medium text-slate-600">{item.name}</span>
+                   <div className="w-2.5 h-2.5 sm:w-3 sm:h-3 rounded-full shrink-0" style={{ backgroundColor: COLORS[idx] }} />
+                   <span className="font-medium text-slate-600 truncate">{item.name}</span>
                  </div>
-                 <span className="text-sm font-bold text-slate-900">{item.value}%</span>
+                 <span className="font-bold text-slate-900 ml-2">{item.value}%</span>
                </div>
              ))}
            </div>
@@ -529,25 +645,25 @@ export default function Dashboard() {
 
 
 
-      <div className="grid lg:grid-cols-2 gap-8">
+      <div className="grid lg:grid-cols-2 gap-6 sm:gap-8 min-w-0">
         {/* Alerts Section */}
-        <div className="bg-white p-8 rounded-[2rem] border border-slate-100 shadow-sm border-t-4 border-t-red-500">
-           <div className="flex items-center justify-between gap-3 mb-6">
-             <div className="flex items-center gap-3">
-               <div className="p-2.5 bg-red-100 text-red-600 rounded-xl">
-                 <AlertTriangle size={22} />
+        <div className="bg-white p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-[2rem] border border-slate-100 shadow-sm border-t-4 border-t-red-500 min-w-0 overflow-hidden">
+           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 sm:mb-6 min-w-0">
+             <div className="flex items-start sm:items-center gap-3 min-w-0">
+               <div className="p-2 sm:p-2.5 bg-red-100 text-red-600 rounded-xl shrink-0 mt-0.5 sm:mt-0">
+                 <AlertTriangle size={20} />
                </div>
-               <div>
-                 <h3 className="font-bold text-slate-800 text-lg">Peringatan Waste (&gt; 20%)</h3>
-                 <p className="text-xs text-slate-500 font-medium">Berdasarkan indikator mutu pelayanan gizi Kemenkes RI (Standar sisa makanan ≤ 20%)</p>
+               <div className="min-w-0">
+                 <h3 className="font-bold text-slate-800 text-base sm:text-lg">Peringatan Waste (&gt; 20%)</h3>
+                 <p className="text-xs text-slate-500 font-medium leading-relaxed">Berdasarkan indikator mutu pelayanan gizi Kemenkes RI (Standar sisa makanan ≤ 20%)</p>
                </div>
              </div>
-             <span className="px-3 py-1 bg-red-50 text-red-700 border border-red-200 rounded-full text-xs font-black">
-               {groupedAlertPatients.length} Pasien Peringatan
+             <span className="self-start sm:self-auto px-2.5 py-1 bg-red-50 text-red-700 border border-red-200 rounded-full text-[11px] sm:text-xs font-black shrink-0">
+               {groupedAlertPatients.length} Pasien
              </span>
            </div>
            
-           <div className="space-y-4">
+           <div className="space-y-3.5 sm:space-y-4">
              {groupedAlertPatients.map(gp => {
                const isExpanded = expandedAlertKey === gp.key;
                const ward = wards.find(w => w.id === gp.wardId);
@@ -556,11 +672,11 @@ export default function Dashboard() {
                  <div key={gp.key} className="border border-red-100 bg-red-50/60 rounded-2xl overflow-hidden transition-all duration-200 shadow-sm hover:border-red-200">
                    <div 
                      onClick={() => setExpandedAlertKey(isExpanded ? null : gp.key)}
-                     className="flex flex-col sm:flex-row sm:items-center justify-between p-4 gap-3 cursor-pointer select-none hover:bg-red-100/40 transition-colors"
+                     className="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 sm:p-4 gap-3 cursor-pointer select-none hover:bg-red-100/40 transition-colors min-w-0"
                    >
-                     <div className="space-y-1 text-left">
-                       <div className="flex items-center gap-2 flex-wrap">
-                         <p className="font-bold text-red-950 text-base">{gp.patientName}</p>
+                     <div className="space-y-1 text-left min-w-0 flex-1">
+                       <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                         <p className="font-bold text-red-950 text-sm sm:text-base">{gp.patientName}</p>
                          <span className="text-[10px] font-black text-red-700 bg-red-100 px-2 py-0.5 rounded-md uppercase">
                            RM: {gp.medicalRecordNumber || '-'}
                          </span>
@@ -571,15 +687,15 @@ export default function Dashboard() {
                            {gp.items.length} Komponen
                          </span>
                        </div>
-                       <p className="text-xs text-slate-600 font-medium">
+                       <p className="text-xs text-slate-600 font-medium truncate">
                          {gp.wardName || ward?.name || 'Rawat Inap'} {gp.roomNumber && gp.roomNumber !== '-' ? `• Kamar ${gp.roomNumber}` : ''}
                        </p>
                      </div>
 
-                     <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 flex-wrap">
-                       <div className="text-right">
-                         <p className="text-xl font-black text-red-600 font-mono">{gp.avgWastePercentage.toFixed(0)}%</p>
-                         <p className="text-[9px] font-bold text-red-500 uppercase tracking-tight">RATA-RATA SISA</p>
+                     <div className="flex items-center justify-between sm:justify-end gap-3 pt-2 sm:pt-0 border-t sm:border-t-0 border-red-100/70 min-w-0">
+                       <div className="text-left sm:text-right">
+                         <p className="text-lg sm:text-xl font-black text-red-600 font-mono leading-none">{gp.avgWastePercentage.toFixed(0)}%</p>
+                         <p className="text-[9px] font-bold text-red-500 uppercase tracking-tight mt-0.5">RATA-RATA SISA</p>
                        </div>
                        <button
                          type="button"
@@ -589,7 +705,7 @@ export default function Dashboard() {
                          }}
                          className="flex items-center gap-1 px-3 py-1.5 bg-white border border-red-200 text-red-700 rounded-xl text-xs font-bold hover:bg-red-100 transition-colors cursor-pointer shadow-sm active:scale-[0.98]"
                        >
-                         <span>{isExpanded ? 'Tutup Detail' : 'Detail Makanan'}</span>
+                         <span>{isExpanded ? 'Tutup' : 'Detail'}</span>
                          {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                        </button>
                      </div>
@@ -698,17 +814,17 @@ export default function Dashboard() {
         </div>
 
         {/* Recent Transactions */}
-        <div className="bg-white p-8 rounded-[2rem] border border-slate-200 shadow-sm">
-            <div className="flex items-center justify-between mb-6">
-               <div className="text-left">
-                 <h3 className="font-bold text-slate-800 text-lg">History Catatan Sisa Makan</h3>
+        <div className="bg-white p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-[2rem] border border-slate-200 shadow-sm min-w-0 overflow-hidden">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 sm:mb-6 min-w-0">
+               <div className="text-left min-w-0">
+                 <h3 className="font-bold text-slate-800 text-base sm:text-lg">History Catatan Sisa Makan</h3>
                  <p className="text-xs text-slate-400 font-medium">Ringkasan per Pasien ({groupedHistoryPatients.length} Pasien)</p>
                </div>
                <button 
                  onClick={() => setShowAllHistoryModal(true)}
-                 className="text-emerald-600 hover:text-emerald-700 text-sm font-bold flex items-center gap-1 cursor-pointer hover:underline transition-all bg-emerald-50 px-3.5 py-1.5 rounded-xl border border-emerald-100 shadow-sm active:scale-[0.98]"
+                 className="self-start sm:self-auto text-emerald-600 hover:text-emerald-700 text-xs sm:text-sm font-bold flex items-center gap-1 cursor-pointer hover:underline transition-all bg-emerald-50 px-3 py-1.5 rounded-xl border border-emerald-100 shadow-sm active:scale-[0.98] shrink-0"
                >
-                 <span>Lihat Semua ({groupedHistoryPatients.length} Pasien)</span> <ChevronRight size={16} />
+                 <span>Lihat Semua ({groupedHistoryPatients.length})</span> <ChevronRight size={14} />
                </button>
             </div>
             
@@ -718,18 +834,18 @@ export default function Dashboard() {
                 const ward = wards.find(w => w.id === gp.wardId);
 
                 return (
-                  <div key={gp.key} className="border border-slate-100 bg-white rounded-2xl overflow-hidden transition-all duration-200 shadow-sm hover:border-slate-200">
+                  <div key={gp.key} className="border border-slate-100 bg-white rounded-2xl overflow-hidden transition-all duration-200 shadow-sm hover:border-slate-200 min-w-0">
                     <div 
                       onClick={() => setExpandedHistoryKey(isExpanded ? null : gp.key)}
-                      className="flex items-center justify-between p-4 gap-3 cursor-pointer select-none hover:bg-slate-50 transition-colors"
+                      className="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 sm:p-4 gap-3 cursor-pointer select-none hover:bg-slate-50 transition-colors min-w-0"
                     >
-                      <div className="flex items-center gap-3 overflow-hidden text-left">
-                        <div className="w-10 h-10 rounded-full bg-emerald-100 text-emerald-800 flex items-center justify-center font-bold text-xs shrink-0">
+                      <div className="flex items-center gap-2.5 sm:gap-3 overflow-hidden text-left min-w-0 flex-1">
+                        <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-emerald-100 text-emerald-800 flex items-center justify-center font-bold text-xs shrink-0">
                           {(gp.patientName || 'P').substring(0, 2).toUpperCase()}
                         </div>
-                        <div className="overflow-hidden">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <p className="font-bold text-slate-800 truncate">{gp.patientName}</p>
+                        <div className="overflow-hidden min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                            <p className="font-bold text-slate-800 text-sm sm:text-base truncate">{gp.patientName}</p>
                             <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded uppercase">
                               {gp.dietType || 'Biasa'}
                             </span>
@@ -743,24 +859,23 @@ export default function Dashboard() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2.5 shrink-0 text-right">
+                      <div className="flex items-center justify-between sm:justify-end gap-2.5 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100 min-w-0">
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             openEditGroupModal(gp);
                           }}
-                          className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-sm active:scale-[0.98]"
+                          className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-sm active:scale-[0.98]"
                         >
-                          <Pencil size={13} className="text-emerald-600" />
-                          <span className="hidden sm:inline">Edit Laporan</span>
-                          <span className="sm:hidden">Edit</span>
+                          <Pencil size={12} className="text-emerald-600" />
+                          <span>Edit</span>
                         </button>
-                        <div>
-                          <p className={`font-mono font-black text-base ${gp.avgWastePercentage > 20 ? 'text-red-600' : 'text-emerald-600'}`}>
+                        <div className="text-right">
+                          <p className={`font-mono font-black text-base ${gp.avgWastePercentage > 20 ? 'text-red-600' : 'text-emerald-600'} leading-none`}>
                             {gp.avgWastePercentage.toFixed(0)}%
                           </p>
-                          <p className="text-[9px] text-slate-400 font-bold uppercase">
+                          <p className="text-[9px] text-slate-400 font-bold uppercase mt-0.5">
                             {gp.latestTimestamp ? format(gp.latestTimestamp, 'dd/MM HH:mm') : '-'}
                           </p>
                         </div>
@@ -772,7 +887,7 @@ export default function Dashboard() {
                           }}
                           className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
                         >
-                          {isExpanded ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+                          {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
                         </button>
                       </div>
                     </div>

@@ -9,7 +9,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAuth } from '../hooks/useAuth';
-import { calculateCumulativeWasteFromRecaps, calculateCumulativeWasteFromTransactions, getTransactionWastePercentage, getPatientKey, getTransactionCycleDay, getComstockPercentage, PatientWasteBreakdown } from '../lib/recap';
+import { calculateCumulativeWasteFromRecaps, calculateCumulativeWasteFromTransactions, getTransactionWastePercentage, getPatientKey, getTransactionCycleDay, getComstockPercentage, PatientWasteBreakdown, parseTimestampToDate } from '../lib/recap';
 import DietSelect from '../components/DietSelect';
 import { saveCustomDiet } from '../constants/dietOptions';
 
@@ -288,7 +288,7 @@ export default function Reports() {
   const [showFilters, setShowFilters] = useState<boolean>(false);
 
   // Tab & Patient Editing States
-  const [viewTab, setViewTab] = useState<'rekap_pasien' | 'record_detail'>('rekap_pasien');
+  const [viewTab, setViewTab] = useState<'laporan_observasi' | 'rekap_pasien' | 'record_detail'>('laporan_observasi');
   const [editingGroup, setEditingGroup] = useState<{
     key: string;
     patientName: string;
@@ -482,14 +482,7 @@ export default function Reports() {
     const unsubTx = onSnapshot(collection(db, 'transactions'), (snapshot) => {
       const txs = snapshot.docs.map(d => {
         const data = d.data();
-        let ts: Date | undefined = undefined;
-        if (data.timestamp?.toDate) {
-          ts = data.timestamp.toDate();
-        } else if (data.timestamp) {
-          ts = new Date(data.timestamp);
-        } else {
-          ts = new Date();
-        }
+        const ts = parseTimestampToDate(data.timestamp) || new Date();
         return {
           id: d.id,
           ...data,
@@ -500,7 +493,7 @@ export default function Reports() {
       setTransactions(txs);
       setLoading(false);
     }, (err) => {
-      console.error("Error subscribing to transactions:", err);
+      console.warn("Error subscribing to transactions:", err);
       setLoading(false);
     });
 
@@ -519,7 +512,25 @@ export default function Reports() {
     };
   }, []);
 
+  // Dynamically consolidate all wards from collection and transactions
+  const wardMap = new Map<string, { id: string; name: string }>();
+  wards.forEach(w => {
+    if (w.name?.trim()) wardMap.set(w.name.trim().toLowerCase(), { id: w.id, name: w.name.trim() });
+  });
+  transactions.forEach(t => {
+    if (t.wardName?.trim()) {
+      const key = t.wardName.trim().toLowerCase();
+      if (!wardMap.has(key)) {
+        wardMap.set(key, { id: t.wardId || t.wardName.trim(), name: t.wardName.trim() });
+      }
+    }
+  });
+  const allWards: { id: string; name: string }[] = Array.from(wardMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+
+  const selectedWardObj = allWards.find(w => w.id === selectedWard);
+
   const monthTransactions = transactions.filter(t => {
+    if (selectedMonth === 'all') return true;
     if (!t.timestamp) return true;
     try {
       const tMonth = format(t.timestamp, 'yyyy-MM');
@@ -532,7 +543,9 @@ export default function Reports() {
   const filteredTransactions = monthTransactions.filter(t => {
     if (t.foodType === 'Semua (Komposit)') return false;
     const nameMatch = searchQuery === '' || (t.patientName || '').toLowerCase().includes(searchQuery.toLowerCase());
-    const wardMatch = selectedWard === 'all' || t.wardId === selectedWard;
+    const wardMatch = selectedWard === 'all' || 
+      t.wardId === selectedWard || 
+      (selectedWardObj && (t.wardName || '').trim().toLowerCase() === selectedWardObj.name.toLowerCase());
     const mealTimeMatch = selectedMealTime === 'all' || t.mealTime === selectedMealTime;
     const foodTypeMatch = selectedFoodType === 'all' || (t.foodType || 'Makanan Pokok') === selectedFoodType;
     
@@ -545,8 +558,7 @@ export default function Reports() {
     };
     const dayOfWeekMatch = selectedDayOfWeek === 'all' || dayOfWeekNum === dayMap[selectedDayOfWeek.toLowerCase()];
     
-    const menu = menus.find(m => m.id === t.menuId);
-    const cycleDayMatch = selectedCycleDay === 'all' || (menu && String(menu.cycleDay) === selectedCycleDay);
+    const cycleDayMatch = selectedCycleDay === 'all' || String(getTransactionCycleDay(t, menus)) === selectedCycleDay;
     
     return nameMatch && wardMatch && mealTimeMatch && foodTypeMatch && dayOfWeekMatch && cycleDayMatch;
   });
@@ -1069,7 +1081,7 @@ export default function Reports() {
   };
 
   const formatIndonesianMonth = (monthStr: string) => {
-    if (!monthStr) return '-';
+    if (!monthStr || monthStr === 'all') return 'Semua Periode (Kumulatif)';
     const parts = monthStr.split('-');
     if (parts.length < 2) return monthStr;
     const year = parts[0];
@@ -1419,35 +1431,94 @@ export default function Reports() {
   const maxCycle = activeCycles.length > 0 ? activeCycles.reduce((prev, current) => (prev.percentage > current.percentage) ? prev : current) : null;
   const minCycle = activeCycles.length > 0 ? activeCycles.reduce((prev, current) => (prev.percentage < current.percentage) ? prev : current) : null;
 
-  const exportToExcel = () => {
+  const exportObservasiToExcel = () => {
     const data = patientRecaps.map((pr, index) => {
-      const isLE25 = pr.wastePercentage <= 20;
+      const isLE20 = pr.wastePercentage <= 20;
 
       return {
         'No.': index + 1,
-        'Tanggal Observasi': pr.latestDateStr || format(new Date(), 'dd/MM/yyyy'),
+        'Waktu Input Realtime': pr.latestDateStr || format(new Date(), 'dd/MM/yyyy HH:mm:ss'),
         'Nama Pasien': pr.patientName,
         'JK': pr.patientGender || '-',
         'No. RM': pr.medicalRecordNumber || '-',
-        'Ruang Rawat': pr.wardName || '-',
+        'Ruang Rawat': pr.wardName || 'Rawat Inap',
+        'No. Kamar': pr.roomNumber || '-',
         'Jenis Diet': pr.dietType || 'Biasa',
         'Metode Pengukuran': pr.methodStr || 'Comstock',
         'Sisa Pagi (%)': pr.pagiPercent !== null ? `${pr.pagiPercent.toFixed(1)}%` : '-',
         'Sisa Siang (%)': pr.siangPercent !== null ? `${pr.siangPercent.toFixed(1)}%` : '-',
         'Sisa Malam (%)': pr.malamPercent !== null ? `${pr.malamPercent.toFixed(1)}%` : '-',
         'Estimasi Sisa Makanan (%)': `${pr.wastePercentage.toFixed(1)}%`,
-        'Sisa <= 20%': isLE25 ? 'Ya' : 'Tidak',
-        'Status Efisiensi': isLE25 ? 'Sesuai Standar (<=20%)' : 'Sisa Tinggi (>20%)',
+        'Sisa <= 20%': isLE20 ? 'Ya' : 'Tidak',
+        'Status Efisiensi': isLE20 ? 'Sesuai Standar (<=20%)' : 'Sisa Tinggi (>20%)',
         'Alasan Tidak Habis': pr.reasonsStr || '-',
         'Nama Ahli Gizi': pr.staffStr || 'Ahli Gizi'
       };
     });
 
-    const filename = `Laporan_Nutriwaste_${selectedMonth}.xlsx`;
-    openExcelPreview(data, filename, 'Laporan Waste', 'Laporan Observasi Sisa Makanan Pasien');
+    const filename = `Laporan_Observasi_Sisa_Makan_${selectedMonth}.xlsx`;
+    openExcelPreview(data, filename, 'Laporan Observasi', 'Laporan Observasi Sisa Makanan Pasien');
   };
 
-  const exportToPDF = () => {
+  const exportCombinedToExcel = () => {
+    const observasiData = patientRecaps.map((pr, index) => ({
+      'No.': index + 1,
+      'Waktu Input Realtime': pr.latestDateStr || format(new Date(), 'dd/MM/yyyy HH:mm:ss'),
+      'Nama Pasien': pr.patientName,
+      'JK': pr.patientGender || '-',
+      'No. RM': pr.medicalRecordNumber || '-',
+      'Ruang Rawat': pr.wardName || 'Rawat Inap',
+      'No. Kamar': pr.roomNumber || '-',
+      'Jenis Diet': pr.dietType || 'Biasa',
+      'Metode Pengukuran': pr.methodStr || 'Comstock',
+      'Estimasi Sisa Makanan (%)': `${pr.wastePercentage.toFixed(1)}%`,
+      'Sisa <= 20%': pr.wastePercentage <= 20 ? 'Ya' : 'Tidak',
+      'Status Efisiensi': pr.wastePercentage <= 20 ? 'Sesuai Standar (<=20%)' : 'Sisa Tinggi (>20%)',
+      'Alasan Tidak Habis': pr.reasonsStr || '-',
+      'Nama Ahli Gizi': pr.staffStr || 'Ahli Gizi'
+    }));
+
+    const recapData = patientRecaps.map((pr, index) => ({
+      'No.': index + 1,
+      'No. RM': pr.medicalRecordNumber,
+      'Nama Pasien': pr.patientName,
+      'JK': pr.patientGender || '-',
+      'Umur': pr.patientAge,
+      'Ruang Rawat': pr.wardName,
+      'No. Kamar': pr.roomNumber,
+      'Jenis Diet': pr.dietType,
+      'Sisa Pagi (%)': pr.pagiPercent !== null ? `${pr.pagiPercent.toFixed(1)}%` : '-',
+      'Sisa Siang (%)': pr.siangPercent !== null ? `${pr.siangPercent.toFixed(1)}%` : '-',
+      'Sisa Malam (%)': pr.malamPercent !== null ? `${pr.malamPercent.toFixed(1)}%` : '-',
+      'Rata-rata Total (%)': `${pr.wastePercentage.toFixed(1)}%`,
+      'Sisa <= 20%': pr.wastePercentage <= 20 ? 'Ya' : 'Tidak',
+      'Status Efisiensi': pr.wastePercentage <= 20 ? 'Sesuai Standar (<=20%)' : 'Sisa Tinggi (>20%)'
+    }));
+
+    const wb = XLSX.utils.book_new();
+    const ws1 = XLSX.utils.json_to_sheet(observasiData);
+    const ws2 = XLSX.utils.json_to_sheet(recapData);
+    XLSX.utils.book_append_sheet(wb, ws1, 'Laporan Observasi');
+    XLSX.utils.book_append_sheet(wb, ws2, 'Rekapitulasi Mutu');
+
+    const headers = observasiData.length > 0 ? Object.keys(observasiData[0]) : [];
+    const rows = observasiData.map(item => headers.map(h => (item as any)[h]));
+
+    setPreviewExcelModal({
+      isOpen: true,
+      title: 'Dokumen Lengkap: Observasi & Rekapitulasi Mutu',
+      filename: `Laporan_Lengkap_Sisa_Makan_${selectedMonth}.xlsx`,
+      headers,
+      rows,
+      sheetName: 'Laporan Observasi',
+      wb
+    });
+  };
+
+  const exportToExcel = exportObservasiToExcel;
+
+  // 1. Ekspor Mandiri: LAPORAN OBSERVASI SISA MAKANAN PASIEN (Sesuai Permintaan Klien)
+  const exportObservasiToPDF = () => {
     const doc = new jsPDF('landscape');
     const monthYearFormatted = formatIndonesianMonth(selectedMonth);
     const printedAt = format(new Date(), 'dd/MM/yyyy HH:mm:ss');
@@ -1467,9 +1538,9 @@ export default function Reports() {
     doc.setTextColor(100);
     doc.text(`Dicetak Realtime: ${printedAt} WITA`, 210, 22);
 
-    // Tabel 1: Log Observasi Data Sisa Makanan Per Pasien (1 Pasien = 1 Baris)
+    // Tabel: Log Observasi Data Sisa Makanan Per Pasien (1 Pasien = 1 Baris)
     const tableData = patientRecaps.map((pr, index) => {
-      const isLE25 = pr.wastePercentage <= 20;
+      const isLE20 = pr.wastePercentage <= 20;
 
       return [
         index + 1,
@@ -1480,8 +1551,8 @@ export default function Reports() {
         pr.dietType || 'Biasa',
         pr.methodStr || 'Comstock',
         `${pr.wastePercentage.toFixed(1)}%`,
-        isLE25 ? 'v' : '',
-        !isLE25 ? 'v' : '',
+        isLE20 ? 'v' : '',
+        !isLE20 ? 'v' : '',
         pr.reasonsStr || '-',
         pr.staffStr || 'Ahli Gizi'
       ];
@@ -1617,16 +1688,207 @@ export default function Reports() {
       }
     });
 
-    // Positions for Rekapitulasi Section at the end of PDF
-    const finalY = (doc as any).lastAutoTable?.finalY || 150;
-    let recapStartY = finalY + 14;
-
-    if (recapStartY > 155) {
+    // Signature Block Resmi RS untuk Laporan Observasi Mandiri
+    const finalY = (doc as any).lastAutoTable?.finalY || 140;
+    let sigY = finalY + 14;
+    if (sigY > 160) {
       doc.addPage();
-      recapStartY = 20;
+      sigY = 25;
     }
+    doc.setFontSize(8.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(30, 41, 59);
 
-    doc.setFontSize(11);
+    doc.text('Mengetahui,', 25, sigY);
+    doc.text('Kepala Ruangan / Instalasi Gizi', 25, sigY + 5);
+    doc.line(25, sigY + 23, 75, sigY + 23);
+    doc.text('(                                                      )', 25, sigY + 24);
+    doc.text('NIP. .................................................', 25, sigY + 28);
+
+    doc.text(`Dicetak: ${format(new Date(), 'dd MMMM yyyy')}`, 215, sigY);
+    doc.text('Petugas Pengamat / Ahli Gizi', 215, sigY + 5);
+    doc.line(215, sigY + 23, 270, sigY + 23);
+    doc.text(`( ${profile?.name || 'Ahli Gizi RSUD'} )`, 215, sigY + 24);
+    doc.text('NIP. .................................................', 215, sigY + 28);
+
+    const filename = `Laporan_Observasi_Sisa_Makan_${selectedMonth}.pdf`;
+    openPdfPreview(doc, filename, 'Laporan Observasi Sisa Makanan Pasien');
+  };
+
+  // 2. Ekspor Gabungan / Lengkap (Arsip Lengkap Kedua Dokumen)
+  const exportCombinedToPDF = () => {
+    const doc = new jsPDF('landscape');
+    const monthYearFormatted = formatIndonesianMonth(selectedMonth);
+    const printedAt = format(new Date(), 'dd/MM/yyyy HH:mm:ss');
+
+    // HALAMAN 1: LAPORAN OBSERVASI SISA MAKANAN PASIEN
+    doc.setFontSize(14);
+    doc.setFont('helvetica', 'bold');
+    doc.text('LAPORAN OBSERVASI SISA MAKANAN PASIEN', 14, 15);
+
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.text(`Bulan / Tahun : ${monthYearFormatted}`, 14, 22);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(100);
+    doc.text(`Dicetak Realtime: ${printedAt} WITA`, 210, 22);
+
+    const tableData = patientRecaps.map((pr, index) => {
+      const isLE20 = pr.wastePercentage <= 20;
+
+      return [
+        index + 1,
+        pr.latestDateStr || format(new Date(), 'dd/MM/yyyy HH:mm:ss'),
+        `${pr.patientName} (${pr.patientGender || '-'})`,
+        pr.medicalRecordNumber || '-',
+        pr.wardName || 'Rawat Inap',
+        pr.dietType || 'Biasa',
+        pr.methodStr || 'Comstock',
+        `${pr.wastePercentage.toFixed(1)}%`,
+        isLE20 ? 'v' : '',
+        !isLE20 ? 'v' : '',
+        pr.reasonsStr || '-',
+        pr.staffStr || 'Ahli Gizi'
+      ];
+    });
+
+    const isOverallEfficient = overallWastePercentage <= 20;
+    const formattedOverallWaste = `${overallWastePercentage.toFixed(2).replace('.', ',')}%`;
+
+    autoTable(doc, {
+      startY: 26,
+      head: [
+        [
+          { content: 'No.', rowSpan: 2 },
+          { content: 'Waktu Input Realtime\n(Tgl & Jam)', rowSpan: 2 },
+          { content: 'Nama Pasien', rowSpan: 2 },
+          { content: 'No. RM', rowSpan: 2 },
+          { content: 'Ruang Rawat', rowSpan: 2 },
+          { content: 'Jenis Diet', rowSpan: 2 },
+          { content: 'Metode Pengukuran\n(Comstock/Timbang)', rowSpan: 2 },
+          { content: 'Estimasi Sisa\nMakanan (%)', rowSpan: 2 },
+          { content: 'Sisa <= 20%', colSpan: 2, styles: { halign: 'center' } },
+          { content: 'Alasan Tidak Habis', rowSpan: 2 },
+          { content: 'Nama Ahli Gizi', rowSpan: 2 }
+        ],
+        [
+          { content: 'Ya', styles: { halign: 'center' } },
+          { content: 'Tidak', styles: { halign: 'center' } }
+        ]
+      ],
+      body: tableData,
+      foot: [
+        [
+          {
+            content: 'Kumulatif Sisa Makanan x 100 %\nJumlah Sampel',
+            colSpan: 7,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 7.5,
+              fillColor: [241, 245, 249],
+              textColor: [15, 23, 42],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: formattedOverallWaste,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 8,
+              fillColor: [241, 245, 249],
+              textColor: isOverallEfficient ? [5, 150, 105] : [225, 29, 72],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: isOverallEfficient ? 'Terpenuhi' : 'Tidak Terpenuhi',
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 7.5,
+              fillColor: [241, 245, 249],
+              textColor: isOverallEfficient ? [5, 150, 105] : [225, 29, 72],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: '≤20%',
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fontStyle: 'bold',
+              fontSize: 7.5,
+              fillColor: [241, 245, 249],
+              textColor: [71, 85, 105],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          },
+          {
+            content: '-',
+            colSpan: 2,
+            styles: {
+              halign: 'center',
+              valign: 'middle',
+              fillColor: [241, 245, 249],
+              textColor: [148, 163, 184],
+              lineWidth: 0.1,
+              lineColor: [180, 180, 180]
+            }
+          }
+        ]
+      ],
+      showFoot: 'lastPage',
+      theme: 'grid',
+      headStyles: {
+        fillColor: [30, 41, 59], // Slate 800
+        textColor: 255,
+        fontSize: 7.5,
+        fontStyle: 'bold',
+        halign: 'center',
+        valign: 'middle',
+        lineWidth: 0.1,
+        lineColor: [200, 200, 200]
+      },
+      styles: {
+        fontSize: 7,
+        cellPadding: 2,
+        valign: 'middle',
+        overflow: 'linebreak',
+        lineWidth: 0.1,
+        lineColor: [220, 220, 220]
+      },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 10 },
+        1: { halign: 'center', cellWidth: 22 },
+        2: { cellWidth: 32 },
+        3: { halign: 'center', cellWidth: 20 },
+        4: { cellWidth: 24 },
+        5: { cellWidth: 20 },
+        6: { halign: 'center', cellWidth: 28 },
+        7: { halign: 'center', cellWidth: 22 },
+        8: { halign: 'center', cellWidth: 12 },
+        9: { halign: 'center', cellWidth: 12 },
+        10: { cellWidth: 35 },
+        11: { cellWidth: 25 }
+      }
+    });
+
+    // HALAMAN 2: REKAPITULASI SISA MAKANAN PASIEN
+    doc.addPage();
+    let recapStartY = 16;
+
+    doc.setFontSize(12);
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(15, 23, 42);
     doc.text(`REKAPITULASI SISA MAKANAN PASIEN (${monthYearFormatted.toUpperCase()})`, 14, recapStartY);
@@ -1758,9 +2020,34 @@ export default function Reports() {
       }
     });
 
-    const filename = `Laporan_Observasi_Sisa_Makan_${selectedMonth}.pdf`;
-    openPdfPreview(doc, filename, 'Laporan Observasi Sisa Makanan Pasien');
+    // Signature Block untuk Dokumen Gabungan
+    const finalY2 = (doc as any).lastAutoTable?.finalY || 140;
+    let sigY2 = finalY2 + 14;
+    if (sigY2 > 160) {
+      doc.addPage();
+      sigY2 = 25;
+    }
+    doc.setFontSize(8.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(30, 41, 59);
+
+    doc.text('Mengetahui,', 25, sigY2);
+    doc.text('Ketua Tim / Komite Mutu RS', 25, sigY2 + 5);
+    doc.line(25, sigY2 + 23, 75, sigY2 + 23);
+    doc.text('(                                                      )', 25, sigY2 + 24);
+    doc.text('NIP. .................................................', 25, sigY2 + 28);
+
+    doc.text(`Dicetak: ${format(new Date(), 'dd MMMM yyyy')}`, 215, sigY2);
+    doc.text('Kepala Instalasi Gizi', 215, sigY2 + 5);
+    doc.line(215, sigY2 + 23, 270, sigY2 + 23);
+    doc.text(`( ${profile?.name || 'Kepala Instalasi Gizi'} )`, 215, sigY2 + 24);
+    doc.text('NIP. .................................................', 215, sigY2 + 28);
+
+    const filename = `Laporan_Lengkap_Sisa_Makan_${selectedMonth}.pdf`;
+    openPdfPreview(doc, filename, 'Laporan Lengkap Observasi & Rekapitulasi Sisa Makanan');
   };
+
+  const exportToPDF = exportObservasiToPDF;
 
   return (
     <div className="space-y-8 pb-12">
@@ -1769,17 +2056,28 @@ export default function Reports() {
           <h2 className="text-3xl font-display font-black text-slate-850 tracking-tight">Laporan Bulanan</h2>
           <p className="text-slate-500 text-sm font-semibold">Pratinjau & ekspor data sisa makanan ke format Excel & PDF</p>
         </div>
-        <div className="flex items-center gap-3 bg-white p-2 rounded-2xl border border-slate-200">
-           <div className="flex items-center gap-2 px-3 text-slate-400">
-             <Calendar size={18} />
-             <span className="text-xs font-bold uppercase tracking-wider">Periode:</span>
-           </div>
-           <input 
-             type="month" 
-             value={selectedMonth}
-             onChange={(e) => setSelectedMonth(e.target.value)}
-             className="bg-transparent text-sm font-bold text-slate-800 outline-none pr-4"
-           />
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setSelectedMonth(selectedMonth === 'all' ? format(new Date(), 'yyyy-MM') : 'all')}
+            className={`px-3 py-2 rounded-xl text-xs font-bold transition-all border cursor-pointer ${
+              selectedMonth === 'all' 
+                ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm' 
+                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            {selectedMonth === 'all' ? '✓ Semua Periode' : 'Lihat Semua Periode'}
+          </button>
+          <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-2xl border border-slate-200 shadow-xs">
+             <Calendar size={16} className="text-slate-400" />
+             <span className="text-xs font-bold uppercase tracking-wider text-slate-400">Bulan:</span>
+             <input 
+               type="month" 
+               value={selectedMonth === 'all' ? '' : selectedMonth}
+               onChange={(e) => setSelectedMonth(e.target.value || 'all')}
+               className="bg-transparent text-xs sm:text-sm font-bold text-slate-800 outline-none pr-2 cursor-pointer"
+             />
+          </div>
         </div>
       </header>
 
@@ -1818,25 +2116,155 @@ export default function Reports() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-         <button 
-           onClick={exportToExcel}
-           disabled={filteredTransactions.length === 0}
-           className="flex items-center justify-center gap-2 px-4 py-3.5 bg-white border border-emerald-200 text-emerald-800 rounded-2xl font-bold hover:bg-emerald-50 transition-all shadow-sm disabled:opacity-50 disabled:shadow-none text-xs sm:text-sm cursor-pointer"
-           title="Pratinjau data spreadsheet Excel sebelum diunduh"
-         >
-           <FileSpreadsheet size={18} className="text-emerald-600" />
-           <span>Pratinjau & Unduh Excel</span>
-         </button>
-         <button 
-           onClick={exportToPDF}
-           disabled={filteredTransactions.length === 0}
-           className="flex items-center justify-center gap-2 px-4 py-3.5 bg-emerald-600 text-white rounded-2xl font-bold hover:bg-emerald-700 transition-all shadow-md shadow-emerald-950/20 disabled:opacity-50 disabled:shadow-none text-xs sm:text-sm cursor-pointer"
-           title="Pratinjau dokumen PDF sebelum diunduh"
-         >
-           <FileText size={18} />
-           <span>Pratinjau & Unduh PDF</span>
-         </button>
+      {/* Banner Informasi Periode Kosong */}
+      {filteredTransactions.length === 0 && (
+        <motion.div
+          initial={{ opacity: 0, y: -10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="p-5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm"
+        >
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="p-2.5 bg-amber-100 text-amber-700 rounded-xl shrink-0">
+              <Info size={20} />
+            </div>
+            <div>
+              <p className="font-bold text-sm">
+                Data Laporan Periode {formatIndonesianMonth(selectedMonth)} Kosong
+              </p>
+              <p className="text-xs text-amber-700 mt-0.5">
+                {transactions.length > 0
+                  ? `Tidak ada transaksi yang tercatat untuk periode ini. Namun terdapat ${transactions.length} catatan pada periode riwayat lain.`
+                  : 'Seluruh data transaksi saat ini kosong. Anda dapat menginput catatan baru melalui menu Input.'}
+              </p>
+            </div>
+          </div>
+          {transactions.length > 0 && selectedMonth !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setSelectedMonth('all')}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition shadow-xs self-start sm:self-auto cursor-pointer shrink-0"
+            >
+              Lihat Semua Periode ({transactions.length} Data)
+            </button>
+          )}
+        </motion.div>
+      )}
+
+      {/* Panel Ekspor & Cetak Terpisah - Sesuai Permintaan Klien & Standar Pelaporan Gizi RS */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {/* Card 1: Laporan Observasi Pasien (Standar Harian RS) */}
+        <div className="bg-white p-5 rounded-3xl border border-slate-200/90 shadow-sm flex flex-col justify-between space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="p-3 bg-emerald-50 text-emerald-700 rounded-2xl shrink-0 border border-emerald-100">
+              <ClipboardCheck size={20} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h4 className="font-display font-black text-slate-850 text-sm">1. Laporan Observasi Pasien</h4>
+                <span className="bg-emerald-100 text-emerald-800 text-[9px] font-bold px-1.5 py-0.5 rounded uppercase">Harian / Bangsal</span>
+              </div>
+              <p className="text-[11px] text-slate-500 font-medium mt-1">Formulir observasi sisa makanan per pasien & waktu makan (Format Standar RS dengan TTD Ahli Gizi)</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={exportObservasiToPDF}
+              disabled={patientRecaps.length === 0}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition shadow-xs disabled:opacity-50 cursor-pointer"
+              title="Unduh Lembar Observasi Mandiri format PDF"
+            >
+              <FileText size={14} />
+              <span>PDF Observasi</span>
+            </button>
+            <button
+              type="button"
+              onClick={exportObservasiToExcel}
+              disabled={patientRecaps.length === 0}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition shadow-xs disabled:opacity-50 cursor-pointer"
+              title="Unduh Lembar Observasi format Excel"
+            >
+              <FileSpreadsheet size={14} className="text-emerald-600" />
+              <span>Excel</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Card 2: Rekapitulasi Mutu SPM (Kemenkes <= 20%) */}
+        <div className="bg-white p-5 rounded-3xl border border-slate-200/90 shadow-sm flex flex-col justify-between space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="p-3 bg-teal-50 text-teal-700 rounded-2xl shrink-0 border border-teal-100">
+              <Activity size={20} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h4 className="font-display font-black text-slate-850 text-sm">2. Rekapitulasi Mutu SPM</h4>
+                <span className="bg-teal-100 text-teal-800 text-[9px] font-bold px-1.5 py-0.5 rounded uppercase">Bulanan / Mutu RS</span>
+              </div>
+              <p className="text-[11px] text-slate-500 font-medium mt-1">Evaluasi mutu pelayanan gizi & evaluasi SPM Kemenkes RI (Sisa ≤ 20%) untuk Manajemen RS</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={exportPatientRecapToPDF}
+              disabled={patientRecaps.length === 0}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold transition shadow-xs disabled:opacity-50 cursor-pointer"
+              title="Unduh Rekapitulasi Mutu SPM format PDF"
+            >
+              <FileText size={14} />
+              <span>PDF Rekap</span>
+            </button>
+            <button
+              type="button"
+              onClick={exportPatientRecapToExcel}
+              disabled={patientRecaps.length === 0}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition shadow-xs disabled:opacity-50 cursor-pointer"
+              title="Unduh Rekapitulasi Mutu format Excel"
+            >
+              <FileSpreadsheet size={14} className="text-teal-600" />
+              <span>Excel</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Card 3: Dokumen Lengkap (Arsip Gabungan) */}
+        <div className="bg-white p-5 rounded-3xl border border-slate-200/90 shadow-sm flex flex-col justify-between space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="p-3 bg-indigo-50 text-indigo-700 rounded-2xl shrink-0 border border-indigo-100">
+              <Layers size={20} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h4 className="font-display font-black text-slate-850 text-sm">3. Dokumen Lengkap (Arsip)</h4>
+                <span className="bg-indigo-100 text-indigo-800 text-[9px] font-bold px-1.5 py-0.5 rounded uppercase">Bundel Akreditasi</span>
+              </div>
+              <p className="text-[11px] text-slate-500 font-medium mt-1">Bundel kedua laporan (Observasi Pasien + Rekapitulasi Mutu) dalam 1 file rapi untuk arsip akreditasi RS</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={exportCombinedToPDF}
+              disabled={patientRecaps.length === 0}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-slate-850 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition shadow-xs disabled:opacity-50 cursor-pointer"
+              title="Unduh Dokumen Gabungan Lengkap format PDF"
+            >
+              <FileText size={14} />
+              <span>PDF Lengkap</span>
+            </button>
+            <button
+              type="button"
+              onClick={exportCombinedToExcel}
+              disabled={patientRecaps.length === 0}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition shadow-xs disabled:opacity-50 cursor-pointer"
+              title="Unduh Multi-Sheet Excel Lengkap"
+            >
+              <FileSpreadsheet size={14} className="text-indigo-600" />
+              <span>Excel Lengkap</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Search & Filter Section */}
@@ -1906,7 +2334,7 @@ export default function Reports() {
                 className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-white outline-none focus:ring-2 focus:ring-emerald-110/20 focus:border-emerald-600 transition-all font-bold text-slate-700 text-xs sm:text-sm cursor-pointer"
               >
                 <option value="all">Semua Bangsal</option>
-                {wards.map(w => (
+                {allWards.map(w => (
                   <option key={w.id} value={w.id}>{w.name}</option>
                 ))}
               </select>
@@ -2039,69 +2467,272 @@ export default function Reports() {
       )}
 
       <div className="bg-white rounded-[2rem] border border-slate-200 shadow-sm overflow-hidden">
-        <div className="p-6 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-           <div className="flex items-center gap-3">
-             <div className="flex bg-slate-100 p-1 rounded-2xl">
+        <div className="p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+           <div className="flex items-center gap-3 overflow-x-auto pb-1 sm:pb-0">
+             <div className="flex bg-slate-100 p-1 rounded-2xl shrink-0">
                <button
                  type="button"
-                 onClick={() => setViewTab('rekap_pasien')}
-                 className={`px-4 py-2 text-xs font-bold rounded-xl transition-all ${
-                   viewTab === 'rekap_pasien'
+                 onClick={() => setViewTab('laporan_observasi')}
+                 className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 ${
+                   viewTab === 'laporan_observasi'
                    ? 'bg-white text-emerald-700 shadow-sm'
                    : 'text-slate-500 hover:text-slate-800'
                  }`}
                >
-                 Rekapitulasi Pasien ({patientRecaps.length})
+                 <ClipboardCheck size={14} />
+                 <span>1. Laporan Observasi ({patientRecaps.length})</span>
+               </button>
+               <button
+                 type="button"
+                 onClick={() => setViewTab('rekap_pasien')}
+                 className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 ${
+                   viewTab === 'rekap_pasien'
+                   ? 'bg-white text-teal-700 shadow-sm'
+                   : 'text-slate-500 hover:text-slate-800'
+                 }`}
+               >
+                 <Activity size={14} />
+                 <span>2. Rekapitulasi Mutu SPM ({patientRecaps.length})</span>
                </button>
                <button
                  type="button"
                  onClick={() => setViewTab('record_detail')}
-                 className={`px-4 py-2 text-xs font-bold rounded-xl transition-all ${
+                 className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 ${
                    viewTab === 'record_detail'
                    ? 'bg-white text-emerald-700 shadow-sm'
                    : 'text-slate-500 hover:text-slate-800'
                  }`}
                >
-                 Log Detail ({filteredTransactions.length})
+                 <Layers size={14} />
+                 <span>3. Log Detail ({filteredTransactions.length})</span>
                </button>
              </div>
            </div>
 
-           {viewTab === 'rekap_pasien' && (
-             <div className="flex items-center gap-2">
+           <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
+             <button
+               type="button"
+               onClick={handleDeleteFilteredReports}
+               disabled={filteredTransactions.length === 0}
+               className="flex items-center justify-center gap-1.5 px-3 py-2 bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold hover:bg-rose-100 transition shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+               title="Hapus seluruh laporan yang tampil di filter saat ini untuk buat ulang"
+             >
+               <Trash2 size={14} />
+               <span>Hapus Filtered</span>
+             </button>
+
+             {viewTab === 'laporan_observasi' && (
+               <>
+                 <button
+                   type="button"
+                   onClick={exportObservasiToExcel}
+                   disabled={patientRecaps.length === 0}
+                   className="flex items-center justify-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold hover:bg-emerald-100 transition shadow-sm cursor-pointer"
+                   title="Unduh Laporan Observasi Spreadsheet"
+                 >
+                   <FileDown size={14} />
+                   <span>Excel Observasi</span>
+                 </button>
+                 <button
+                   type="button"
+                   onClick={exportObservasiToPDF}
+                   disabled={patientRecaps.length === 0}
+                   className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700 transition shadow-sm cursor-pointer"
+                   title="Unduh Laporan Observasi Dokumen Resmi PDF"
+                 >
+                   <FileDown size={14} />
+                   <span>PDF Observasi</span>
+                 </button>
+               </>
+             )}
+
+             {viewTab === 'rekap_pasien' && (
+               <>
+                 <button
+                   type="button"
+                   onClick={exportPatientRecapToExcel}
+                   disabled={patientRecaps.length === 0}
+                   className="flex items-center justify-center gap-1.5 px-3 py-2 bg-teal-50 text-teal-700 border border-teal-200 rounded-xl text-xs font-bold hover:bg-teal-100 transition shadow-sm cursor-pointer"
+                   title="Unduh Rekapitulasi Mutu Spreadsheet"
+                 >
+                   <FileDown size={14} />
+                   <span>Excel Rekap</span>
+                 </button>
+                 <button
+                   type="button"
+                   onClick={exportPatientRecapToPDF}
+                   disabled={patientRecaps.length === 0}
+                   className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-teal-600 text-white rounded-xl text-xs font-bold hover:bg-teal-700 transition shadow-sm cursor-pointer"
+                   title="Unduh Rekapitulasi Mutu PDF"
+                 >
+                   <FileDown size={14} />
+                   <span>PDF Rekap</span>
+                 </button>
+               </>
+             )}
+
+             {viewTab === 'record_detail' && (
                <button
                  type="button"
-                 onClick={handleDeleteFilteredReports}
+                 onClick={exportObservasiToExcel}
                  disabled={filteredTransactions.length === 0}
-                 className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold hover:bg-rose-100 transition shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                 title="Hapus seluruh laporan yang tampil di filter saat ini untuk buat ulang"
-               >
-                 <Trash2 size={14} />
-                 <span>Hapus Filtered</span>
-               </button>
-               <button
-                 type="button"
-                 onClick={exportPatientRecapToExcel}
-                 disabled={patientRecaps.length === 0}
-                 className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold hover:bg-emerald-100 transition shadow-sm cursor-pointer"
+                 className="flex items-center justify-center gap-1.5 px-3 py-2 bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold hover:bg-slate-100 transition shadow-sm cursor-pointer"
                >
                  <FileDown size={14} />
-                 <span>Excel Rekap</span>
+                 <span>Excel Detail</span>
                </button>
-               <button
-                 type="button"
-                 onClick={exportPatientRecapToPDF}
-                 disabled={patientRecaps.length === 0}
-                 className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700 transition shadow-sm cursor-pointer"
-               >
-                 <FileDown size={14} />
-                 <span>PDF Rekap</span>
-               </button>
-             </div>
-           )}
+             )}
+           </div>
         </div>
         
-        {viewTab === 'rekap_pasien' ? (
+        {viewTab === 'laporan_observasi' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-100">
+                  <th className="px-4 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider text-center">No</th>
+                  <th className="px-5 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider">Waktu Input Realtime</th>
+                  <th className="px-5 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider">Nama Pasien</th>
+                  <th className="px-4 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider">No. RM</th>
+                  <th className="px-5 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider">Ruang Rawat</th>
+                  <th className="px-4 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider">Jenis Diet</th>
+                  <th className="px-4 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider text-center">Metode</th>
+                  <th className="px-4 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider text-center">Estimasi Sisa (%)</th>
+                  <th className="px-4 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider text-center">Sisa ≤ 20%</th>
+                  <th className="px-5 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider">Alasan Tidak Habis</th>
+                  <th className="px-4 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider">Ahli Gizi</th>
+                  <th className="px-5 py-3.5 font-bold text-slate-500 uppercase text-[10px] tracking-wider text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-50">
+                {loading ? (
+                  Array.from({ length: 5 }).map((_, i) => (
+                    <tr key={i} className="animate-pulse">
+                      <td colSpan={12} className="px-6 py-4"><div className="h-4 bg-slate-100 rounded w-full"></div></td>
+                    </tr>
+                  ))
+                ) : patientRecaps.length === 0 ? (
+                  <tr>
+                    <td colSpan={12} className="px-6 py-12 text-center text-slate-400 italic">
+                      Tidak ada data observasi pasien untuk periode bulan ini.
+                    </td>
+                  </tr>
+                ) : (
+                  patientRecaps.map((pr, idx) => {
+                    const isLE20 = pr.wastePercentage <= 20;
+                    return (
+                      <tr key={pr.patientKey} className="hover:bg-slate-50 transition-colors">
+                        <td className="px-4 py-4 text-center font-mono font-bold text-slate-500">{idx + 1}</td>
+                        <td className="px-5 py-4 font-mono text-xs text-slate-600 font-semibold whitespace-nowrap">
+                          {pr.latestDateStr || '-'}
+                        </td>
+                        <td className="px-5 py-4">
+                          <p className="font-extrabold text-slate-800 leading-tight">
+                            {pr.patientName} ({pr.patientGender || '-'})
+                          </p>
+                          <p className="text-[10px] text-slate-400 font-semibold mt-0.5">
+                            {pr.patientAge ? `${pr.patientAge} th` : '-'}
+                          </p>
+                        </td>
+                        <td className="px-4 py-4 font-mono font-bold text-slate-700 whitespace-nowrap">
+                          {pr.medicalRecordNumber || '-'}
+                        </td>
+                        <td className="px-5 py-4">
+                          <p className="text-slate-700 font-bold">{pr.wardName || 'Rawat Inap'}</p>
+                          <p className="text-[10px] text-slate-400">Kamar: {pr.roomNumber || '-'}</p>
+                        </td>
+                        <td className="px-4 py-4">
+                          <span className="px-2.5 py-1 bg-slate-100 text-slate-700 text-[10px] font-extrabold rounded uppercase">
+                            {pr.dietType || 'Biasa'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-4 text-center">
+                          <span className="text-xs font-semibold text-slate-600">
+                            {pr.methodStr || 'Comstock'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-4 text-center font-mono font-black text-sm">
+                          <span className={isLE20 ? 'text-emerald-600' : 'text-rose-600'}>
+                            {pr.wastePercentage.toFixed(1)}%
+                          </span>
+                        </td>
+                        <td className="px-4 py-4 text-center">
+                          <span className={`px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                            isLE20 
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' 
+                              : 'bg-rose-50 text-rose-700 border border-rose-200'
+                          }`}>
+                            {isLE20 ? 'Ya' : 'Tidak'}
+                          </span>
+                        </td>
+                        <td className="px-5 py-4 text-xs text-slate-600 max-w-[180px] truncate" title={pr.reasonsStr || '-'}>
+                          {pr.reasonsStr || '-'}
+                        </td>
+                        <td className="px-4 py-4 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {pr.staffStr || 'Ahli Gizi'}
+                        </td>
+                        <td className="px-5 py-4 text-right space-x-2 shrink-0 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); openEditGroupModal(pr); }}
+                            className="p-2 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-xl transition border border-slate-200 cursor-pointer"
+                            title="Edit Laporan Pasien & Sisa Makanan"
+                          >
+                            <Pencil size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); handleDeletePatient(pr.patientName, pr.txIds, pr.patientKey); }}
+                            className="p-2 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-xl transition border border-rose-200 cursor-pointer"
+                            title="Hapus Seluruh Data Laporan Pasien Ini"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); setSelectedTx(pr.sampleTx); }}
+                            className="px-3 py-1.5 bg-emerald-600 text-white font-bold rounded-xl text-xs hover:bg-emerald-700 transition cursor-pointer"
+                          >
+                            Detail
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+              <tfoot>
+                <tr className="bg-slate-100 font-bold border-t-2 border-slate-300 text-slate-800">
+                  <td colSpan={7} className="px-6 py-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                      <span className="font-display font-black uppercase text-xs tracking-wider text-slate-900">
+                        KUMULATIF SISA MAKANAN x 100 % / JUMLAH SAMPEL:
+                      </span>
+                      <span className="text-xs text-slate-600 font-semibold">
+                        (Total Kumulatif: {totalCumulativeWaste.toFixed(1)}% / {totalPatients} Pasien)
+                      </span>
+                    </div>
+                  </td>
+                  <td className="px-4 py-4 text-center font-mono font-black text-base text-emerald-700">
+                    {overallWastePercentage.toFixed(1)}%
+                  </td>
+                  <td className="px-4 py-4 text-center">
+                    <span className={`px-2.5 py-1 rounded-full text-[9px] font-black uppercase tracking-wider ${
+                      overallWastePercentage <= 20 
+                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' 
+                        : 'bg-rose-100 text-rose-800 border border-rose-300'
+                    }`}>
+                      {overallWastePercentage <= 20 ? 'Terpenuhi (≤20%)' : 'Tidak Terpenuhi (>20%)'}
+                    </span>
+                  </td>
+                  <td colSpan={3} className="px-4 py-4 text-slate-500 text-xs italic">
+                    Standar Indikator Mutu Pelayanan Gizi Kemenkes RI: Sisa Makanan ≤ 20%
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        ) : viewTab === 'rekap_pasien' ? (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead>

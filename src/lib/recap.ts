@@ -1,6 +1,30 @@
 import { Transaction, COMSTOCK_VALUES } from '../types';
 
 /**
+ * Mengubah sembarang format timestamp (Firestore Timestamp, Date, Object seconds, string, number)
+ * menjadi objek Date JavaScript yang valid, atau null jika gagal.
+ */
+export function parseTimestampToDate(timestamp: any): Date | null {
+  if (!timestamp) return null;
+  if (timestamp instanceof Date) return isNaN(timestamp.getTime()) ? null : timestamp;
+  if (typeof timestamp.toDate === 'function') {
+    try {
+      const d = timestamp.toDate();
+      if (d instanceof Date && !isNaN(d.getTime())) return d;
+    } catch {}
+  }
+  if (typeof timestamp.seconds === 'number') {
+    const d = new Date(timestamp.seconds * 1000);
+    if (!isNaN(d.getTime())) return d;
+  }
+  try {
+    const d = new Date(timestamp);
+    if (!isNaN(d.getTime())) return d;
+  } catch {}
+  return null;
+}
+
+/**
  * Menghasilkan kunci identifikasi unik per pasien yang aman dan tidak tertumpuk/bertabrakan
  * bahkan jika Nomor Rekam Medis (No. RM) tidak diisi atau bernilai '-'.
  */
@@ -67,18 +91,24 @@ export function getTransactionCycleDay(t: Transaction, menus?: any[]): number {
   if (t.cycleDay && typeof t.cycleDay === 'number' && t.cycleDay >= 1 && t.cycleDay <= 10) {
     return t.cycleDay;
   }
+  if (t.cycleDay && typeof t.cycleDay === 'string') {
+    const parsed = parseInt(t.cycleDay, 10);
+    if (!isNaN(parsed) && parsed >= 1 && parsed <= 10) return parsed;
+  }
   if (t.menuId && menus && menus.length > 0) {
     const matchedMenu = menus.find(m => m.id === t.menuId);
     if (matchedMenu && matchedMenu.cycleDay) {
-      return matchedMenu.cycleDay;
+      return Number(matchedMenu.cycleDay);
     }
   }
   if (t.timestamp) {
     try {
-      const d = t.timestamp instanceof Date ? t.timestamp : (t.timestamp?.toDate ? t.timestamp.toDate() : new Date(t.timestamp));
-      const dayOfMonth = d.getDate();
-      if (dayOfMonth === 31) return 1;
-      return ((dayOfMonth - 1) % 10) + 1;
+      const d = parseTimestampToDate(t.timestamp);
+      if (d) {
+        const dayOfMonth = d.getDate();
+        if (dayOfMonth === 31) return 1;
+        return ((dayOfMonth - 1) % 10) + 1;
+      }
     } catch (e) {
       return 1;
     }
@@ -134,12 +164,6 @@ export interface PatientRecapItem {
  * 2. Total Kumulatif Sisa Makanan Pasien = Jumlah persentase sisa makanan seluruh pasien.
  * 3. Rekapitulasi Kumulatif (%) = (Total Kumulatif Sisa Makanan Pasien / Jumlah Pasien)
  * 4. Validasi jika Jumlah Pasien = 0 maka mengembalikan 0% (mencegah divide by zero).
- *
- * Contoh Acuan:
- * - Pasien 1: 28%
- * - Pasien 2: 20%
- * - Jumlah Pasien: 2
- * - Perhitungan: ((28 + 20) / 2) = 24%
  */
 export function calculateCumulativeWasteFromRecaps(patientRecaps: { wastePercentage: number }[]): {
   overallWastePercentage: number;
@@ -148,7 +172,6 @@ export function calculateCumulativeWasteFromRecaps(patientRecaps: { wastePercent
 } {
   const totalPatients = patientRecaps.length;
 
-  // Validasi penanganan jika Jumlah Pasien = 0 (mencegah divide by zero)
   if (!patientRecaps || totalPatients === 0) {
     return {
       overallWastePercentage: 0,
@@ -204,9 +227,9 @@ export function calculateCumulativeWasteFromTransactions(txs: Transaction[]): {
     const stdW = (t.wasteWeight + t.consumptionWeight) || 400;
 
     let dateStr = '-';
-    if (t.timestamp) {
+    const d = parseTimestampToDate(t.timestamp);
+    if (d) {
       try {
-        const d = t.timestamp instanceof Date ? t.timestamp : (t.timestamp.toDate ? t.timestamp.toDate() : new Date(t.timestamp));
         dateStr = d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
       } catch (e) {
         dateStr = '-';
@@ -312,7 +335,7 @@ export function groupTransactionsByPatient(txs: Transaction[]): GroupedPatient[]
   txs.forEach(t => {
     const rawKey = getPatientKey(t);
     const existing = map.get(rawKey);
-    const tDate = t.timestamp || null;
+    const tDate = parseTimestampToDate(t.timestamp);
 
     if (!existing) {
       map.set(rawKey, {

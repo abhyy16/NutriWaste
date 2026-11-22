@@ -106,7 +106,7 @@ export default function CompleteProfile() {
         photoURL: photoURL,
         role: role,
         createdAt: serverTimestamp(),
-      });
+      }, { merge: true });
       
       await refreshProfile?.();
       setTimeout(() => navigate('/', { replace: true }), 100);

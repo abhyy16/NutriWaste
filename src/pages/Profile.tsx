@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { doc, updateDoc, collection, getDocs, orderBy, query, addDoc } from 'firebase/firestore';
+import { doc, updateDoc, setDoc, collection, getDocs, orderBy, query, addDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../hooks/useAuth';
 import { motion, AnimatePresence } from 'motion/react';
@@ -100,13 +100,13 @@ export default function Profile() {
         }
       }
 
-      await updateDoc(doc(db, 'users', user.uid), {
+      await setDoc(doc(db, 'users', user.uid), {
         name,
         nip,
         assignedWardId: finalWardId,
         photoURL: photoURL,
         role: role,
-      });
+      }, { merge: true });
       
       await refreshProfile?.();
       setSuccess(true);
