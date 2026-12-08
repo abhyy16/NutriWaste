@@ -50,7 +50,7 @@ export function getPatientKey(t: {
 }
 
 /**
- * Mengubah skala Comstock (0-5) ke persentase sisa makanan standar:
+ * Mengubah skala Comstock (0-5) ke persentase estimasi visual porsi piring:
  * Skala 0: 0% (Habis Total)
  * Skala 1: 25% (Sisa 1/4)
  * Skala 2: 50% (Sisa 1/2)
@@ -70,15 +70,57 @@ export function getComstockPercentage(scale: number): number {
   }
 }
 
+/**
+ * Menghitung persentase sisa makanan satu transaksi berdasarkan Rumus Skor Comstock:
+ * Persentase = (Skor Comstock / 5) × 100%
+ * Sehingga rata-rata dari N komponen menu selalu identik dengan (Σ Skor Comstock / (N × 5)) × 100%.
+ * Jika transaksi berbasis timbangan (tanpa comstockScale), menggunakan (Berat Sisa / Berat Standar) × 100%.
+ */
 export function getTransactionWastePercentage(t: Transaction): number {
   if (t.comstockScale !== undefined && t.comstockScale !== null) {
-    return getComstockPercentage(t.comstockScale);
+    return Math.min(Math.max((Number(t.comstockScale) / 5) * 100, 0), 100);
   }
   const totalWeight = (t.wasteWeight || 0) + (t.consumptionWeight || 0);
   if (totalWeight > 0) {
     return ((t.wasteWeight || 0) / totalWeight) * 100;
   }
   return 0;
+}
+
+/**
+ * Menghitung persentase sisa makanan sekumpulan transaksi menggunakan Rumus Skor Comstock:
+ * Rumus: (Total Skor Comstock ÷ [Jumlah Komponen × 5]) × 100%
+ */
+export function calculateComstockOrWeightPercentage(items: Transaction[]): number {
+  if (!items || items.length === 0) return 0;
+
+  let comstockScoreSum = 0;
+  let comstockCount = 0;
+  let weightPctSum = 0;
+  let weightCount = 0;
+
+  items.forEach(t => {
+    if (t.comstockScale !== undefined && t.comstockScale !== null) {
+      comstockScoreSum += Number(t.comstockScale);
+      comstockCount += 1;
+    } else {
+      const totalWeight = (t.wasteWeight || 0) + (t.consumptionWeight || 0);
+      const pct = totalWeight > 0 ? ((t.wasteWeight || 0) / totalWeight) * 100 : 0;
+      weightPctSum += pct;
+      weightCount += 1;
+    }
+  });
+
+  if (comstockCount > 0 && weightCount === 0) {
+    return (comstockScoreSum / (comstockCount * 5)) * 100;
+  }
+  if (weightCount > 0 && comstockCount === 0) {
+    return weightPctSum / weightCount;
+  }
+
+  const totalItems = comstockCount + weightCount;
+  if (totalItems === 0) return 0;
+  return (((comstockScoreSum / 5) * 100) + weightPctSum) / totalItems;
 }
 
 /**
@@ -213,10 +255,9 @@ export function calculateCumulativeWasteFromTransactions(txs: Transaction[]): {
     patientKey: string;
     patientName: string;
     medicalRecordNumber: string;
-    totalPctSum: number;
-    count: number;
     totalWaste: number;
     totalServed: number;
+    items: Transaction[];
     assessments: PatientAssessmentDetail[];
   }>();
 
@@ -253,17 +294,15 @@ export function calculateCumulativeWasteFromTransactions(txs: Transaction[]): {
         patientKey: key,
         patientName: t.patientName || 'Pasien Tanpa Nama',
         medicalRecordNumber: t.medicalRecordNumber || '-',
-        totalPctSum: pct,
-        count: 1,
         totalWaste: t.wasteWeight || 0,
         totalServed: stdW,
+        items: [t],
         assessments: [assessmentItem]
       });
     } else {
-      existing.totalPctSum += pct;
-      existing.count += 1;
       existing.totalWaste += (t.wasteWeight || 0);
       existing.totalServed += stdW;
+      existing.items.push(t);
       existing.assessments.push(assessmentItem);
     }
   });
@@ -272,8 +311,8 @@ export function calculateCumulativeWasteFromTransactions(txs: Transaction[]): {
     patientKey: p.patientKey,
     patientName: p.patientName,
     medicalRecordNumber: p.medicalRecordNumber,
-    avgWastePercentage: p.count > 0 ? p.totalPctSum / p.count : 0,
-    txCount: p.count,
+    avgWastePercentage: calculateComstockOrWeightPercentage(p.items),
+    txCount: p.items.length,
     assessments: p.assessments
   }));
 
@@ -363,9 +402,8 @@ export function groupTransactionsByPatient(txs: Transaction[]): GroupedPatient[]
   });
 
   return Array.from(map.values()).map(g => {
-    const sumPct = g.items.reduce((sum, item) => sum + getTransactionWastePercentage(item), 0);
-    const avgWastePercentage = g.items.length > 0 ? sumPct / g.items.length : 0;
-    const isHighWaste = avgWastePercentage > 20 || g.items.some(i => getTransactionWastePercentage(i) > 20);
+    const avgWastePercentage = calculateComstockOrWeightPercentage(g.items);
+    const isHighWaste = avgWastePercentage > 20;
 
     return {
       ...g,

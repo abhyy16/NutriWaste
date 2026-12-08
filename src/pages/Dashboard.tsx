@@ -763,7 +763,9 @@ export default function Dashboard() {
                                          {itemWaste.toFixed(0)}% Sisa
                                        </span>
                                        <p className="text-[9px] text-slate-400 font-semibold">
-                                         {scaleObj?.label || `Skala ${item.comstockScale}`}
+                                         {item.comstockScale !== undefined && item.comstockScale !== null
+                                           ? `Skor ${item.comstockScale}/5`
+                                           : (scaleObj?.label || '-')}
                                        </p>
                                      </div>
 
@@ -940,7 +942,9 @@ export default function Dashboard() {
                                       {itemWaste.toFixed(0)}%
                                     </span>
                                     <p className="text-[9px] text-slate-400 font-semibold">
-                                      {scaleObj?.label || `${itemWaste}%`}
+                                      {item.comstockScale !== undefined && item.comstockScale !== null
+                                        ? `Skor ${item.comstockScale}/5`
+                                        : (scaleObj?.label || `${itemWaste}%`)}
                                     </p>
                                   </div>
 
@@ -1829,7 +1833,9 @@ export default function Dashboard() {
                                         {itemWaste.toFixed(0)}%
                                       </span>
                                       <p className="text-[9px] text-slate-400 font-semibold">
-                                        {scaleObj?.label || `${itemWaste}%`}
+                                        {item.comstockScale !== undefined && item.comstockScale !== null
+                                          ? `Skor ${item.comstockScale}/5`
+                                          : (scaleObj?.label || `${itemWaste}%`)}
                                       </p>
                                     </div>
 

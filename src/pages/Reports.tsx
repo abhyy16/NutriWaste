@@ -9,7 +9,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAuth } from '../hooks/useAuth';
-import { calculateCumulativeWasteFromRecaps, calculateCumulativeWasteFromTransactions, getTransactionWastePercentage, getPatientKey, getTransactionCycleDay, getComstockPercentage, PatientWasteBreakdown, parseTimestampToDate } from '../lib/recap';
+import { calculateCumulativeWasteFromRecaps, calculateCumulativeWasteFromTransactions, calculateComstockOrWeightPercentage, getTransactionWastePercentage, getPatientKey, getTransactionCycleDay, getComstockPercentage, PatientWasteBreakdown, parseTimestampToDate } from '../lib/recap';
 import DietSelect from '../components/DietSelect';
 import { saveCustomDiet } from '../constants/dietOptions';
 
@@ -213,7 +213,15 @@ function MiniBarChartCard({ title, data, maxItem, minItem, icon: Icon }: {
                                         ))}
                                       </div>
                                       <div className="pt-1.5 border-t border-slate-150 text-[8.5px] font-mono text-slate-600 bg-slate-50 p-2 rounded-lg">
-                                        Perhitungan Rata-rata Pasien: ({p.assessments.map(a => `${a.percentage.toFixed(0)}%`).join(' + ')}) ÷ {p.assessments.length} = <span className="font-bold text-slate-800">{p.avgWastePercentage.toFixed(1)}%</span>
+                                        {p.assessments.every(a => a.comstockScale !== undefined && a.comstockScale !== null) ? (
+                                          <>
+                                            Rumus Skor Comstock: ({p.assessments.map(a => a.comstockScale).join(' + ')}) ÷ ({p.assessments.length} × 5) × 100% = <span className="font-bold text-slate-800">{p.avgWastePercentage.toFixed(1)}%</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            Perhitungan Rata-rata Pasien: ({p.assessments.map(a => `${a.percentage.toFixed(0)}%`).join(' + ')}) ÷ {p.assessments.length} = <span className="font-bold text-slate-800">{p.avgWastePercentage.toFixed(1)}%</span>
+                                          </>
+                                        )}
                                       </div>
                                     </div>
                                   )}
@@ -574,15 +582,12 @@ export default function Reports() {
     roomNumber: string;
     dietType: string;
     totalAssessments: number;
-    totalPctSum: number;
     totalWasteWeight: number;
     totalServedWeight: number;
-    pagiPctSum: number;
-    pagiCount: number;
-    siangPctSum: number;
-    siangCount: number;
-    malamPctSum: number;
-    malamCount: number;
+    allItems: Transaction[];
+    pagiItems: Transaction[];
+    siangItems: Transaction[];
+    malamItems: Transaction[];
     reasonsSet: Set<string>;
     staffSet: Set<string>;
     methodsSet: Set<string>;
@@ -595,7 +600,6 @@ export default function Reports() {
     const key = getPatientKey(t);
     const existing = patientRecapMap.get(key);
     const stdW = (t.wasteWeight + t.consumptionWeight) || 400;
-    const pct = getTransactionWastePercentage(t);
 
     const mt = (t.mealTime || '').toLowerCase();
     const isPagi = mt.includes('pagi') || mt.includes('sarapan');
@@ -625,15 +629,12 @@ export default function Reports() {
         roomNumber: t.roomNumber || '-',
         dietType: t.dietType || 'Biasa',
         totalAssessments: 1,
-        totalPctSum: pct,
         totalWasteWeight: t.wasteWeight || 0,
         totalServedWeight: stdW,
-        pagiPctSum: isPagi ? pct : 0,
-        pagiCount: isPagi ? 1 : 0,
-        siangPctSum: (!isPagi && !isMalam) ? pct : 0,
-        siangCount: (!isPagi && !isMalam) ? 1 : 0,
-        malamPctSum: isMalam ? pct : 0,
-        malamCount: isMalam ? 1 : 0,
+        allItems: [t],
+        pagiItems: isPagi ? [t] : [],
+        siangItems: (!isPagi && !isMalam) ? [t] : [],
+        malamItems: isMalam ? [t] : [],
         reasonsSet,
         staffSet,
         methodsSet,
@@ -643,9 +644,9 @@ export default function Reports() {
       });
     } else {
       existing.totalAssessments += 1;
-      existing.totalPctSum += pct;
       existing.totalWasteWeight += (t.wasteWeight || 0);
       existing.totalServedWeight += stdW;
+      existing.allItems.push(t);
       existing.txIds.push(t.id);
 
       if (tReason && tReason !== '-') existing.reasonsSet.add(tReason);
@@ -654,27 +655,24 @@ export default function Reports() {
       if (tDate > existing.latestTimestamp) existing.latestTimestamp = tDate;
 
       if (isPagi) {
-        existing.pagiPctSum += pct;
-        existing.pagiCount += 1;
+        existing.pagiItems.push(t);
       } else if (isMalam) {
-        existing.malamPctSum += pct;
-        existing.malamCount += 1;
+        existing.malamItems.push(t);
       } else {
-        existing.siangPctSum += pct;
-        existing.siangCount += 1;
+        existing.siangItems.push(t);
       }
     }
   });
 
   const patientRecaps = Array.from(patientRecapMap.values()).map(pr => {
-    // Rata-rata persentase sisa makanan pasien dari transaksi yang dicatat
-    const wastePercentage = pr.totalAssessments > 0
-      ? pr.totalPctSum / pr.totalAssessments
+    // Gunakan Rumus Skor Comstock standar: (Total Skor / [Jumlah Komponen x 5]) x 100%
+    const wastePercentage = pr.allItems.length > 0
+      ? calculateComstockOrWeightPercentage(pr.allItems)
       : (pr.totalServedWeight > 0 ? (pr.totalWasteWeight / pr.totalServedWeight) * 100 : 0);
 
-    const pagiPercent = pr.pagiCount > 0 ? pr.pagiPctSum / pr.pagiCount : null;
-    const siangPercent = pr.siangCount > 0 ? pr.siangPctSum / pr.siangCount : null;
-    const malamPercent = pr.malamCount > 0 ? pr.malamPctSum / pr.malamCount : null;
+    const pagiPercent = pr.pagiItems.length > 0 ? calculateComstockOrWeightPercentage(pr.pagiItems) : null;
+    const siangPercent = pr.siangItems.length > 0 ? calculateComstockOrWeightPercentage(pr.siangItems) : null;
+    const malamPercent = pr.malamItems.length > 0 ? calculateComstockOrWeightPercentage(pr.malamItems) : null;
 
     const reasonsStr = Array.from(pr.reasonsSet).join(', ') || '-';
     const staffStr = Array.from(pr.staffSet).join(', ') || 'Ahli Gizi';
@@ -2933,8 +2931,7 @@ export default function Reports() {
                         </td>
                         <td className="px-6 py-4 text-right">
                           {(() => {
-                            const stdW = (t.wasteWeight + t.consumptionWeight) || 400;
-                            const pct = Math.round((t.wasteWeight / stdW) * 100);
+                            const pct = Math.round(getTransactionWastePercentage(t));
                             return (
                               <span className={`font-black ${pct > 20 ? 'text-rose-500' : 'text-emerald-600'}`}>
                                 {pct}%
@@ -3765,7 +3762,7 @@ export default function Reports() {
                     {/* visual slider scale */}
                     {(() => {
                       const stdW = (selectedTx.wasteWeight + selectedTx.consumptionWeight) || 400;
-                      const pct = Math.round((selectedTx.wasteWeight / stdW) * 100);
+                      const pct = Math.round(getTransactionWastePercentage(selectedTx));
                       return (
                         <>
                           <div className="grid grid-cols-3 gap-3">
